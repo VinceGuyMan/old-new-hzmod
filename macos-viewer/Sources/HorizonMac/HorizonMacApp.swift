@@ -81,6 +81,7 @@ struct MainView: View {
         .onChange(of: controller.qualityMode) { _, _ in controller.pushSettingsUpdate() }
         .onChange(of: controller.bottomMode) { _, _ in controller.pushSettingsUpdate() }
         .onChange(of: controller.packetSize) { _, _ in controller.pushSettingsUpdate() }
+        .onChange(of: controller.topSampler) { _, _ in controller.pushSettingsUpdate() }
         .onChange(of: controller.refinementEnabled) { _, _ in controller.pushSettingsUpdate() }
         .onChange(of: controller.slicedBottomEnabled) { _, _ in controller.pushSettingsUpdate() }
         .onChange(of: controller.smoothPacingEnabled) { _, _ in controller.pushSettingsUpdate() }
@@ -352,6 +353,19 @@ struct MainView: View {
                 }
 
                 PanelCard(title: "Engine Tuning") {
+                    labeledPicker("Top Sampler") {
+                        Picker("Top Sampler", selection: $controller.topSampler) {
+                            ForEach(HzTopSampler.allCases) { sampler in
+                                Text(sampler.label).tag(sampler)
+                            }
+                        }
+                        .labelsHidden()
+                        .accessibilityLabel("Top Sampler")
+                        .controlSize(.small)
+                        .disabled(controller.isBenchmarking || controller.protocolMode != .hz2026UDP)
+                        .help("Sampling method for half-resolution tiles on the 3DS top screen")
+                    }
+
                     VStack(alignment: .leading, spacing: 7) {
                         Toggle("Sharpen Still", isOn: $controller.refinementEnabled)
                             .help("Progressively refine non-dirty tiles up to lossless QOI / BC1")
@@ -602,6 +616,10 @@ struct TelemetryInspectorView: View {
                         kvRow("Loop Period", t.hasExt ? String(format: "%.1f ms", Double(t.loopUs) / 1000.0) : "—")
                         kvRow("Breather Sleep", t.hasExt ? String(format: "%.1f ms", Double(t.sleepUs) / 1000.0) : "—")
                         kvRow("Chunk", t.hasExt ? (t.chunkKB == 0 ? "1.4K MTU" : "\(t.chunkKB)K") : "1.4K MTU")
+                        if controller.isConnected && controller.protocolMode == .hz2026UDP && controller.topSampler != .deviceDefault {
+                            let confirmed = t.hasExt && t.samplerAck == controller.topSampler.rawValue
+                            kvRow("Top Sampler", confirmed ? controller.topSampler.label : "Unconfirmed", highlight: confirmed ? .primary : .orange)
+                        }
                     }
                     Divider().opacity(0.4)
                     Text(s.statusText)
@@ -707,9 +725,32 @@ enum HorizonMacEntry {
     static func main() {
         let args = CommandLine.arguments
         if args.contains("--bench") {
+            if args.contains("--help") {
+                print("HorizonMac --bench [--ip ADDRESS] [--port PORT] [--seconds SECONDS] [--quick] [--allow-core0] [--chunk KB] [--sampler 1|2|3] [--config LABEL] [--out-dir DIRECTORY]")
+                print("Samplers: 1 = legacy vertical, 2 = two-pixel diagonal, 3 = four-pixel box.")
+                print("Pass a matrix label such as Auto-1.4K-Slice+Ref to benchmark a single configuration.")
+                return
+            }
             func argVal(_ flag: String) -> String? {
                 guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
-                return args[i + 1]
+                let value = args[i + 1]
+                return value.hasPrefix("--") ? nil : value
+            }
+            let sampler: HzTopSampler
+            if args.contains("--sampler") {
+                guard let value = argVal("--sampler"), let raw = UInt8(value),
+                      let explicitSampler = HzTopSampler(rawValue: raw), explicitSampler != .deviceDefault else {
+                    fputs("ERROR: --sampler requires 1, 2, or 3.\n", stderr)
+                    Foundation.exit(2)
+                }
+                sampler = explicitSampler
+            } else {
+                sampler = .deviceDefault
+            }
+            let configLabel = argVal("--config")
+            if args.contains("--config") && configLabel == nil {
+                fputs("ERROR: --config requires a matrix label.\n", stderr)
+                Foundation.exit(2)
             }
             let ip = argVal("--ip") ?? "10.0.0.169"
             let port = UInt16(argVal("--port") ?? "") ?? HzConstants.defaultUdpPort
@@ -725,6 +766,8 @@ enum HorizonMacEntry {
                 quick: quick,
                 allowCore0: allowCore0,
                 fixedChunkKB: fixedChunk,
+                topSampler: sampler,
+                configLabel: configLabel,
                 outputDir: outDir
             ) { msg in
                 print("[Auto-Tune] \(msg)")

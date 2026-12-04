@@ -318,6 +318,7 @@ public final class HzStreamController: ObservableObject {
     @Published public var qualityMode: HzQualityMode = .autoAdaptive
     @Published public var bottomMode: HzBottomMode = .smart
     @Published public var packetSize: HzPacketSize = .auto
+    @Published public var topSampler: HzTopSampler = .deviceDefault
     @Published public var refinementEnabled: Bool = true
     @Published public var slicedBottomEnabled: Bool = true
     @Published public var smoothPacingEnabled: Bool = false
@@ -413,6 +414,7 @@ public final class HzStreamController: ObservableObject {
         stats.fpsTop = 0
         stats.fpsBot = 0
         stats.kbps = 0
+        stats.telemetry = HzTelemetry()
     }
 
     public func requestKeyframe() {
@@ -432,6 +434,7 @@ public final class HzStreamController: ObservableObject {
         stats.statusText = "Auto-Tuning \(ip)..."
 
         let fixedChunk: UInt8? = (packetSize.wireChunkKB == 0) ? 0 : nil
+        let sampler = topSampler
         Task.detached(priority: .userInitiated) { [weak self] in
             let report = HzBenchmarkRunner.runAutoTune(
                 hostIP: ip,
@@ -439,7 +442,8 @@ public final class HzStreamController: ObservableObject {
                 secondsPerConfig: quick ? 3.5 : 5.0,
                 quick: quick,
                 allowCore0: allowCore0,
-                fixedChunkKB: fixedChunk
+                fixedChunkKB: fixedChunk,
+                topSampler: sampler
             ) { msg in
                 Task { @MainActor [weak self] in
                     self?.benchmarkStatus = msg
@@ -486,13 +490,9 @@ public final class HzStreamController: ObservableObject {
         return f
     }
 
-    public func pushSettingsUpdate() {
-        framebuffer.setSmoothPacing(smoothPacingEnabled)
-        guard isConnected, protocolMode == .hz2026UDP else { return }
+    private func makeStreamStartPacket() -> Data {
         let (mask, div) = currentControlMaskAndDiv()
-        let botOnly = bottomOnlyFocus
-        netQueue.async { [weak self] in self?.latestBottomOnly = botOnly }
-        let pkt = Hz26Codec.makeControlPacket(
+        return Hz26Codec.makeControlPacket(
             cmd: .startUDP,
             udpPort: boundLocalPort,
             screenMask: mask,
@@ -500,12 +500,21 @@ public final class HzStreamController: ObservableObject {
             bottomDiv: div,
             udpChunkKB: packetSize.wireChunkKB,
             expFlags: currentExpFlags(),
-            refineBudget: 24
+            refineBudget: 24,
+            topSampler: topSampler
         )
+    }
+
+    public func pushSettingsUpdate() {
+        framebuffer.setSmoothPacing(smoothPacingEnabled)
+        guard isConnected, protocolMode == .hz2026UDP else { return }
+        let botOnly = bottomOnlyFocus
+        netQueue.async { [weak self] in self?.latestBottomOnly = botOnly }
         // Send 2x UDP burst so setting changes never get lost on 2.4 GHz Wi-Fi
-        sendUdpControl(pkt)
+        sendUdpControl(makeStreamStartPacket())
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-            self?.sendUdpControl(pkt)
+            guard let self, self.isConnected, self.protocolMode == .hz2026UDP else { return }
+            self.sendUdpControl(self.makeStreamStartPacket())
         }
     }
 
@@ -563,6 +572,11 @@ public final class HzStreamController: ObservableObject {
         self.targetAddr = remote
         self.udpFd = fd
 
+        let botOnly = bottomOnlyFocus
+        netQueue.async { [weak self] in
+            self?.latestBottomOnly = botOnly
+            self?.latestTelem = HzTelemetry()
+        }
         let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: netQueue)
         src.setEventHandler { [weak self] in
             guard let self else { return }
@@ -609,19 +623,7 @@ public final class HzStreamController: ObservableObject {
         src.resume()
         self.udpSource = src
 
-        let (mask, div) = currentControlMaskAndDiv()
-        let botOnly = bottomOnlyFocus
-        netQueue.async { [weak self] in self?.latestBottomOnly = botOnly }
-        let startPkt = Hz26Codec.makeControlPacket(
-            cmd: .startUDP,
-            udpPort: localPort,
-            screenMask: mask,
-            qualityMode: qualityMode,
-            bottomDiv: div,
-            udpChunkKB: packetSize.wireChunkKB,
-            expFlags: currentExpFlags(),
-            refineBudget: 24
-        )
+        let startPkt = makeStreamStartPacket()
 
         // Trigger macOS's native Local Network permission dialog cleanly via Bonjour NWBrowser
         if nwBrowser == nil {
@@ -652,17 +654,7 @@ public final class HzStreamController: ObservableObject {
             Task { @MainActor in
                 guard let self, self.isConnected, self.protocolMode == .hz2026UDP else { return }
                 if self.stats.fpsTop == 0 && self.stats.fpsBot == 0 {
-                    let (maskNow, divNow) = self.currentControlMaskAndDiv()
-                    let pkt = Hz26Codec.makeControlPacket(
-                        cmd: .startUDP,
-                        udpPort: localPort,
-                        screenMask: maskNow,
-                        qualityMode: self.qualityMode,
-                        bottomDiv: divNow,
-                        udpChunkKB: self.packetSize.wireChunkKB,
-                        expFlags: self.currentExpFlags(),
-                        refineBudget: 24
-                    )
+                    let pkt = self.makeStreamStartPacket()
                     let sent = self.sendUdpControl(pkt)
                     if sent < 0 && errno == EHOSTUNREACH {
                         self.stats.statusText = "Blocked by macOS Local Network — allow HorizonMac in System Settings → Privacy & Security → Local Network"

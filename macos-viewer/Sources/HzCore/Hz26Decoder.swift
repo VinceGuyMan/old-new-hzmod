@@ -72,6 +72,23 @@ public enum HzControlCommand: UInt8, Sendable {
     case ping = 0x04
 }
 
+public enum HzTopSampler: UInt8, CaseIterable, Identifiable, Sendable {
+    case deviceDefault = 0
+    case legacyVertical = 1
+    case diagonal = 2
+    case box = 3
+
+    public var id: UInt8 { rawValue }
+    public var label: String {
+        switch self {
+        case .deviceDefault: return "3DS Default"
+        case .legacyVertical: return "Legacy Vertical"
+        case .diagonal: return "Two-Pixel Diagonal"
+        case .box: return "Four-Pixel Box"
+        }
+    }
+}
+
 public enum HzQualityMode: UInt8, CaseIterable, Identifiable, Sendable {
     case autoAdaptive = 0
     case losslessQOI = 1
@@ -147,6 +164,7 @@ public struct HzTelemetry: Sendable, Equatable {
     public var refineTiles: UInt16 = 0
     public var core0Active: Bool = false
     public var chunkKB: UInt8 = 0
+    public var samplerAck: UInt8 = 0
     public var hasExt: Bool = false
 
     public init(
@@ -161,6 +179,7 @@ public struct HzTelemetry: Sendable, Equatable {
         refineTiles: UInt16 = 0,
         core0Active: Bool = false,
         chunkKB: UInt8 = 0,
+        samplerAck: UInt8 = 0,
         hasExt: Bool = false
     ) {
         self.dmaUs = dmaUs
@@ -174,6 +193,7 @@ public struct HzTelemetry: Sendable, Equatable {
         self.refineTiles = refineTiles
         self.core0Active = core0Active
         self.chunkKB = chunkKB
+        self.samplerAck = samplerAck
         self.hasExt = hasExt
     }
 }
@@ -224,7 +244,8 @@ public enum Hz26Codec {
         cpuLimit: UInt8 = 0,
         udpChunkKB: UInt8 = 0,
         expFlags: UInt8 = 0,
-        refineBudget: UInt8 = 0
+        refineBudget: UInt8 = 0,
+        topSampler: HzTopSampler = .deviceDefault
     ) -> Data {
         var bytes = [UInt8](repeating: 0, count: 12)
         bytes[0] = HzConstants.ctrlMagic
@@ -238,7 +259,7 @@ public enum Hz26Codec {
         bytes[8] = udpChunkKB
         bytes[9] = expFlags
         bytes[10] = refineBudget
-        bytes[11] = 0
+        bytes[11] = cmd == .startUDP ? topSampler.rawValue : 0
         return Data(bytes)
     }
 
@@ -779,6 +800,7 @@ public enum Hz26Codec {
             if hasTelem {
                 let tOff = bodyEnd
                 if hasTelemV2 {
+                    let chunkAndSampler = bytes[tOff + 31]
                     telem = HzTelemetry(
                         dmaUs: u32(tOff),
                         scanUs: u32(tOff + 4),
@@ -790,7 +812,8 @@ public enum Hz26Codec {
                         sleepUs: u32(tOff + 24),
                         refineTiles: u16(tOff + 28),
                         core0Active: bytes[tOff + 30] != 0,
-                        chunkKB: bytes[tOff + 31],
+                        chunkKB: chunkAndSampler & 0x0F,
+                        samplerAck: chunkAndSampler >> 4,
                         hasExt: true
                     )
                 } else {

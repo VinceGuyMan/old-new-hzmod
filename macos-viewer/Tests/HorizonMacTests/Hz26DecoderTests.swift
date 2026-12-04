@@ -24,6 +24,11 @@ final class Hz26DecoderTests: XCTestCase {
         XCTAssertEqual(pkt[10], 24)
         XCTAssertEqual(pkt[11], 0)
         XCTAssertEqual(HzPacketSize.auto.wireChunkKB, 0)
+
+        for sampler in HzTopSampler.allCases {
+            XCTAssertEqual(Hz26Codec.makeControlPacket(cmd: .startUDP, topSampler: sampler)[11], sampler.rawValue)
+        }
+        XCTAssertEqual(Hz26Codec.makeControlPacket(cmd: .stop, topSampler: .box)[11], 0)
     }
 
     func testUdpPacketDecodeAndTelemetry() {
@@ -242,7 +247,7 @@ final class Hz26DecoderTests: XCTestCase {
         putU32(tOff + 24, 3000)   // sleepUs
         putU16(tOff + 28, 18)     // refineTiles
         pkt[tOff + 30] = 1        // core0Active
-        pkt[tOff + 31] = 7        // chunkKB
+        pkt[tOff + 31] = 0x37     // box sampler acknowledgement + chunkKB
 
         let crc = pkt.withUnsafeBufferPointer { Hz26Codec.crc16($0, zeroRange: 14..<16) }
         pkt[14] = UInt8(crc & 0xFF); pkt[15] = UInt8(crc >> 8)
@@ -261,13 +266,73 @@ final class Hz26DecoderTests: XCTestCase {
         XCTAssertEqual(parsed?.telemetry?.refineTiles, 18)
         XCTAssertEqual(parsed?.telemetry?.core0Active, true)
         XCTAssertEqual(parsed?.telemetry?.chunkKB, 7)
+        XCTAssertEqual(parsed?.telemetry?.samplerAck, HzTopSampler.box.rawValue)
         XCTAssertEqual(topBuf[0], 0xAAAA)
         XCTAssertEqual(topBuf[13 * 240 + 209], 0xAAAA)
     }
 
     func testBenchmarkSingleRunLoopback() {
+        withBenchmarkLoopback { port in
+            let cfg = HzBenchConfig(label: "Loopback-1.4K", qualityMode: .autoAdaptive, chunkKB: 0, expFlags: 0x06)
+            let (res, err) = HzBenchmarkRunner.runSingle(hostIP: "127.0.0.1", port: port, seconds: 0.55, config: cfg)
+            XCTAssertNil(err)
+            XCTAssertNotNil(res)
+            XCTAssertGreaterThan(res?.topFPS ?? 0, 5.0)
+            XCTAssertEqual(res?.lossPct ?? 99.0, 0.0, accuracy: 0.01)
+            XCTAssertEqual(res?.effChunkKB, 1)
+            XCTAssertEqual(res?.samplerAck, 0)
+        }
+    }
+
+    func testBenchmarkSelectedConfigRecordsSamplerAcknowledgement() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        try withBenchmarkLoopback(samplerRequest: .diagonal, acknowledgements: [nil, 2]) { port in
+            let label = "MaxFPS-1.4K-SliceOnly"
+            let report = HzBenchmarkRunner.runAutoTune(
+                hostIP: "127.0.0.1", port: port, secondsPerConfig: 0.55,
+                topSampler: .diagonal, configLabel: label, outputDir: dir.path
+            )
+            XCTAssertNil(report.error)
+            XCTAssertEqual(report.results.map(\.config.label), [label])
+            XCTAssertEqual(report.winner?.config.qualityMode, .turboBTC8)
+            XCTAssertEqual(report.winner?.config.expFlags, HzConstants.expSlicedBot)
+            XCTAssertEqual(report.winner?.samplerAck, 2)
+
+            let csv = try String(contentsOf: dir.appendingPathComponent("latest.csv"), encoding: .utf8)
+            let lines = csv.split(separator: "\n")
+            XCTAssertEqual(lines.count, 2)
+            XCTAssertTrue(lines.first?.hasSuffix(",sampler_request,sampler_ack") ?? false)
+            XCTAssertTrue(lines.last?.hasSuffix(",2,2") ?? false)
+            let markdown = try String(contentsOf: dir.appendingPathComponent("latest.md"), encoding: .utf8)
+            XCTAssertTrue(markdown.contains("| Sampler request | Sampler ack |"))
+            XCTAssertTrue(markdown.contains("| 2 | 2 |"))
+        }
+    }
+
+    func testBenchmarkRejectsMissingOrConflictingSamplerAcknowledgement() {
+        for acks: [UInt8?] in [[nil], [0], [3, 2]] {
+            withBenchmarkLoopback(samplerRequest: .box, acknowledgements: acks) { port in
+                let cfg = HzBenchConfig(
+                    label: "Loopback-1.4K", qualityMode: .autoAdaptive, chunkKB: 0,
+                    expFlags: 0x06, topSampler: .box
+                )
+                let (res, err) = HzBenchmarkRunner.runSingle(hostIP: "127.0.0.1", port: port, seconds: 0.55, config: cfg)
+                XCTAssertNil(res)
+                XCTAssertTrue(err?.contains("Top sampler 3 was not consistently acknowledged") ?? false)
+            }
+        }
+    }
+
+    private func withBenchmarkLoopback(
+        samplerRequest: HzTopSampler = .deviceDefault,
+        acknowledgements: [UInt8?] = [0],
+        run: (UInt16) throws -> Void
+    ) rethrows {
         let srv = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
         XCTAssertGreaterThanOrEqual(srv, 0)
+        guard srv >= 0 else { return }
         defer { Darwin.close(srv) }
 
         var addr = sockaddr_in()
@@ -281,6 +346,7 @@ final class Hz26DecoderTests: XCTestCase {
             }
         }
         XCTAssertEqual(rc, 0)
+        guard rc == 0 else { return }
 
         var actual = sockaddr_in()
         var alen = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -301,19 +367,24 @@ final class Hz26DecoderTests: XCTestCase {
                 }
             }
             guard got >= 12 else { return }
+            XCTAssertEqual(rx[11], samplerRequest.rawValue)
             let replyPort = UInt16(rx[2]) | (UInt16(rx[3]) << 8)
             peer.sin_port = replyPort.bigEndian
 
             for fid: UInt16 in 0..<8 {
-                var pkt = [UInt8](repeating: 0, count: 16 + 32)
+                let samplerAck = acknowledgements[Int(fid) % acknowledgements.count]
+                var pkt = [UInt8](repeating: 0, count: samplerAck == nil ? 16 : 16 + 32)
                 pkt[0] = UInt8(HzConstants.udpMagic & 0xFF)
                 pkt[1] = UInt8(HzConstants.udpMagic >> 8)
                 pkt[2] = UInt8(fid & 0xFF); pkt[3] = UInt8(fid >> 8)
                 pkt[4] = 2 // top RGB565
-                pkt[6] = HzConstants.flagEndOfFrame | HzConstants.flagHasTelemetry | HzConstants.flagTelemV2
+                pkt[6] = HzConstants.flagEndOfFrame
                 pkt[12] = UInt8(fid & 0xFF)
-                pkt[16 + 16 + 0] = 1 // pktsSent = 1
-                pkt[16 + 16 + 15] = 1 // chunkKB = 1
+                if let samplerAck {
+                    pkt[6] |= HzConstants.flagHasTelemetry | HzConstants.flagTelemV2
+                    pkt[32] = 1 // pktsSent = 1
+                    pkt[47] = (samplerAck << 4) | 1
+                }
                 let crc = pkt.withUnsafeBufferPointer { Hz26Codec.crc16($0, zeroRange: 14..<16) }
                 pkt[14] = UInt8(crc & 0xFF); pkt[15] = UInt8(crc >> 8)
                 _ = pkt.withUnsafeBytes { raw in
@@ -327,12 +398,7 @@ final class Hz26DecoderTests: XCTestCase {
             }
         }
 
-        let cfg = HzBenchConfig(label: "Loopback-1.4K", qualityMode: .autoAdaptive, chunkKB: 0, expFlags: 0x06)
-        let (res, err) = HzBenchmarkRunner.runSingle(hostIP: "127.0.0.1", port: port, seconds: 0.55, config: cfg)
-        XCTAssertNil(err)
-        XCTAssertNotNil(res)
-        XCTAssertGreaterThan(res?.topFPS ?? 0, 5.0)
-        XCTAssertEqual(res?.lossPct ?? 99.0, 0.0, accuracy: 0.01)
+        try run(port)
     }
 
     func testPerTileQualityMapMixedCodecs() {

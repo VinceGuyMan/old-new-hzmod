@@ -8,6 +8,7 @@ public struct HzBenchConfig: Sendable, Hashable {
     public let bottomDiv: UInt8
     public let screenMask: UInt8
     public let refineBudget: UInt8
+    public let topSampler: HzTopSampler
 
     public init(
         label: String,
@@ -16,7 +17,8 @@ public struct HzBenchConfig: Sendable, Hashable {
         expFlags: UInt8,
         bottomDiv: UInt8 = HzConstants.botDivSmart,
         screenMask: UInt8 = 0x03,
-        refineBudget: UInt8 = 24
+        refineBudget: UInt8 = 24,
+        topSampler: HzTopSampler = .deviceDefault
     ) {
         self.label = label
         self.qualityMode = qualityMode
@@ -25,6 +27,7 @@ public struct HzBenchConfig: Sendable, Hashable {
         self.bottomDiv = bottomDiv
         self.screenMask = screenMask
         self.refineBudget = refineBudget
+        self.topSampler = topSampler
     }
 }
 
@@ -49,6 +52,7 @@ public struct HzBenchmarkResult: Sendable {
     public let refine: Double
     public let core0: Bool
     public let effChunkKB: UInt8
+    public let samplerAck: UInt8
     public let steady: Bool
     public let score: Double
 }
@@ -137,7 +141,8 @@ public enum HzBenchmarkRunner {
             bottomDiv: config.bottomDiv,
             udpChunkKB: config.chunkKB,
             expFlags: config.expFlags,
-            refineBudget: config.refineBudget
+            refineBudget: config.refineBudget,
+            topSampler: config.topSampler
         )
         let stopPkt = Hz26Codec.makeControlPacket(
             cmd: .stop,
@@ -204,6 +209,7 @@ public enum HzBenchmarkRunner {
         var refList: [Double] = []
         var core0Seen = false
         var effChunkKB: UInt8 = 0
+        var samplerAcks: Set<UInt8> = []
         var hSolidCnt = 0
         var h12Cnt = 0
         var h16Cnt = 0
@@ -263,6 +269,7 @@ public enum HzBenchmarkRunner {
                         encMs.append(Double(t.encodeUs) / 1000.0)
                         netMs.append(Double(t.netUs) / 1000.0)
                         if t.hasExt {
+                            samplerAcks.insert(t.samplerAck)
                             pktsList.append(Double(t.pktsSent))
                             dropsSum += Int(t.eagainDrops)
                             loopMs.append(Double(t.loopUs) / 1000.0)
@@ -290,6 +297,12 @@ public enum HzBenchmarkRunner {
         _ = sendCtrl(stopPkt)
         usleep(30_000)
         _ = sendCtrl(stopPkt)
+
+        let requestedSampler = config.topSampler.rawValue
+        if requestedSampler != 0, samplerAcks != [requestedSampler] {
+            let received = samplerAcks.isEmpty ? "no top-frame V2 telemetry" : samplerAcks.sorted().map(String.init).joined(separator: ", ")
+            return (nil, "Top sampler \(requestedSampler) was not consistently acknowledged in \(config.label) (received: \(received))")
+        }
 
         var intervalsMs: [Double] = []
         if topTimesNs.count >= 2 {
@@ -343,6 +356,7 @@ public enum HzBenchmarkRunner {
             refine: mean(refList),
             core0: core0Seen,
             effChunkKB: effChunkKB,
+            samplerAck: samplerAcks.count == 1 ? (samplerAcks.first ?? 0) : 0,
             steady: steady,
             score: score
         ), nil)
@@ -355,15 +369,39 @@ public enum HzBenchmarkRunner {
         quick: Bool = false,
         allowCore0: Bool = false,
         fixedChunkKB: UInt8? = nil,
+        topSampler: HzTopSampler = .deviceDefault,
+        configLabel: String? = nil,
         outputDir: String = defaultBenchDir,
         progress: (@Sendable (String) -> Void)? = nil
     ) -> HzBenchmarkReport {
-        // 1. Safe ascending chunk probe (skipped if caller specifies fixedChunkKB)
+        func failure(_ message: String) -> HzBenchmarkReport {
+            HzBenchmarkReport(
+                hostIP: hostIP, results: [], winner: nil, bestWorkingChunkKB: 0,
+                markdown: "Benchmark failed: \(message)", mdPath: "", csvPath: "", error: message
+            )
+        }
+
+        let selectedChunkKB: UInt8?
+        if let configLabel {
+            let fields = configLabel.split(separator: "-", omittingEmptySubsequences: false)
+            guard fields.count == 3, fields[1].hasSuffix("K"),
+                  let chunk: UInt8 = fields[1] == "1.4K" ? 0 : UInt8(fields[1].dropLast()) else {
+                return failure("Invalid matrix label: \(configLabel). Expected a label such as Auto-1.4K-Slice+Ref.")
+            }
+            if let fixedChunkKB, fixedChunkKB != chunk {
+                return failure("Chunk in \(configLabel) conflicts with --chunk \(fixedChunkKB).")
+            }
+            selectedChunkKB = chunk
+        } else {
+            selectedChunkKB = fixedChunkKB
+        }
+
+        // 1. Safe ascending chunk probe when the caller leaves the chunk open.
         var allResults: [HzBenchmarkResult] = []
-        var bestChunk: UInt8 = fixedChunkKB ?? 0
+        var bestChunk: UInt8 = selectedChunkKB ?? 0
         var firstErr: String? = nil
 
-        if fixedChunkKB == nil {
+        if selectedChunkKB == nil {
             let probeChunks: [UInt8] = quick ? [0, 2] : [0, 2, 3, 6]
             for (idx, ch) in probeChunks.enumerated() {
                 let lbl = ch == 0 ? "Probe-1.4K" : "Probe-\(ch)K"
@@ -372,7 +410,8 @@ public enum HzBenchmarkRunner {
                     label: lbl,
                     qualityMode: .turboBTC8,
                     chunkKB: ch,
-                    expFlags: HzConstants.expSlicedBot | HzConstants.expRefinement
+                    expFlags: HzConstants.expSlicedBot | HzConstants.expRefinement,
+                    topSampler: topSampler
                 )
                 let (res, err) = runSingle(hostIP: hostIP, port: port, seconds: min(3.5, secondsPerConfig), config: cfg)
                 if let r = res, r.topFPS > 0.5 {
@@ -381,9 +420,13 @@ public enum HzBenchmarkRunner {
                     usleep(400_000)
                 } else {
                     if idx == 0 { firstErr = err }
+                    if let err { progress?("\(cfg.label): \(err)") }
                     _ = runSingle(
                         hostIP: hostIP, port: port, seconds: 0.6,
-                        config: HzBenchConfig(label: "Restore-1.4K", qualityMode: .autoAdaptive, chunkKB: 0, expFlags: 0x06)
+                        config: HzBenchConfig(
+                            label: "Restore-1.4K", qualityMode: .autoAdaptive, chunkKB: 0, expFlags: 0x06,
+                            topSampler: topSampler
+                        )
                     )
                     break
                 }
@@ -391,10 +434,7 @@ public enum HzBenchmarkRunner {
         }
 
         if let err = firstErr {
-            return HzBenchmarkReport(
-                hostIP: hostIP, results: [], winner: nil, bestWorkingChunkKB: 0,
-                markdown: "Benchmark failed: \(err)", mdPath: "", csvPath: "", error: err
-            )
+            return failure(err)
         }
 
         // 2. Codec & feature matrix at bestWorkingChunk
@@ -420,9 +460,16 @@ public enum HzBenchmarkRunner {
                     label: "\(mName)-\(chTag)-\(fName)",
                     qualityMode: m,
                     chunkKB: bestChunk,
-                    expFlags: fl
+                    expFlags: fl,
+                    topSampler: topSampler
                 ))
             }
+        }
+        if let configLabel {
+            guard let config = matrix.first(where: { $0.label == configLabel }) else {
+                return failure("Unknown matrix label: \(configLabel). Available: \(matrix.map(\.label).joined(separator: ", ")).")
+            }
+            matrix = [config]
         }
 
         var lastMatrixErr: String? = nil
@@ -441,29 +488,32 @@ public enum HzBenchmarkRunner {
         let sorted = allResults.sorted { $0.score > $1.score }
         let winner = sorted.first
 
+        let chunkHeading = configLabel == nil ? "Best safe chunk" : "Requested chunk"
         var md = [
             "# HzMod 2026 Auto-Tune (\(hostIP):\(port), \(String(format: "%.1f", secondsPerConfig))s/run)",
-            "Best safe chunk: **\(bestChunk == 0 ? "1.4K (MTU)" : "\(bestChunk)K")**",
+            "\(chunkHeading): **\(bestChunk == 0 ? "1.4K (MTU)" : "\(bestChunk)K")**",
             "",
-            "| Rank | Config | Mode | Chunk | Flags | Top FPS | Bot FPS | p50 (ms) | p95 (ms) | Loss % | KB/s | DMA | Scan | Enc | WiFi | Pkts | Ref | C0 | Steady |",
-            "|---:|:---|---:|---:|:---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
+            "| Rank | Config | Mode | Chunk | Flags | Top FPS | Bot FPS | p50 (ms) | p95 (ms) | Loss % | KB/s | DMA | Scan | Enc | WiFi | Pkts | Ref | C0 | Steady | Sampler request | Sampler ack |",
+            "|---:|:---|---:|---:|:---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|---:|---:|",
         ]
         var csvLines = [
-            "label,mode,chunk_kb,eff_chunk_kb,flags,top_fps,bot_fps,p50_ms,p95_ms,max_ms,loss_pct,kbps,dma_ms,scan_ms,enc_ms,net_ms,pkts,drops,refine,core0,steady,score"
+            "label,mode,chunk_kb,eff_chunk_kb,flags,top_fps,bot_fps,p50_ms,p95_ms,max_ms,loss_pct,kbps,dma_ms,scan_ms,enc_ms,net_ms,pkts,drops,refine,core0,steady,score,sampler_request,sampler_ack"
         ]
         for (idx, r) in sorted.enumerated() {
             let chStr = r.config.chunkKB == 0 ? "1.4K" : "\(r.config.chunkKB)K"
             md.append(String(
-                format: "| %d | %@ | %d | %@ | 0x%02X | %.2f | %.2f | %.1f | %.1f | %.2f | %.1f | %.2f | %.2f | %.2f | %.2f | %.1f | %.1f | %d | %@ |",
+                format: "| %d | %@ | %d | %@ | 0x%02X | %.2f | %.2f | %.1f | %.1f | %.2f | %.1f | %.2f | %.2f | %.2f | %.2f | %.1f | %.1f | %d | %@ | %d | %d |",
                 idx + 1, r.config.label, r.config.qualityMode.rawValue, chStr, r.config.expFlags,
                 r.topFPS, r.botFPS, r.p50Ms, r.p95Ms, r.lossPct, r.kbps,
-                r.dmaMs, r.scanMs, r.encMs, r.netMs, r.pkts, r.refine, r.core0 ? 1 : 0, r.steady ? "YES" : "no"
+                r.dmaMs, r.scanMs, r.encMs, r.netMs, r.pkts, r.refine, r.core0 ? 1 : 0, r.steady ? "YES" : "no",
+                r.config.topSampler.rawValue, r.samplerAck
             ))
             csvLines.append(String(
-                format: "%@,%d,%d,%d,0x%02X,%.2f,%.2f,%.1f,%.1f,%.1f,%.2f,%.1f,%.2f,%.2f,%.2f,%.2f,%.1f,%d,%.1f,%d,%@,%0.3f",
+                format: "%@,%d,%d,%d,0x%02X,%.2f,%.2f,%.1f,%.1f,%.1f,%.2f,%.1f,%.2f,%.2f,%.2f,%.2f,%.1f,%d,%.1f,%d,%@,%0.3f,%d,%d",
                 r.config.label, r.config.qualityMode.rawValue, r.config.chunkKB, r.effChunkKB, r.config.expFlags,
                 r.topFPS, r.botFPS, r.p50Ms, r.p95Ms, r.maxMs, r.lossPct, r.kbps,
-                r.dmaMs, r.scanMs, r.encMs, r.netMs, r.pkts, r.drops, r.refine, r.core0 ? 1 : 0, r.steady ? "YES" : "no", r.score
+                r.dmaMs, r.scanMs, r.encMs, r.netMs, r.pkts, r.drops, r.refine, r.core0 ? 1 : 0, r.steady ? "YES" : "no", r.score,
+                r.config.topSampler.rawValue, r.samplerAck
             ))
         }
         if sorted.isEmpty, let failMsg = lastMatrixErr {
