@@ -81,6 +81,7 @@ static uint8_t  s_udp_pkt[HZ26_UDP_JUMBO_MAX] __attribute__((aligned(32)));
 static uint8_t  s_tile_q[2][HZ26_TOP_TILES];
 static uint8_t  s_tile_text[2][HZ26_TOP_TILES]; // 1 = detected text/caption/HUD tile (priority full-res!)
 static uint8_t  s_tile_age[2][HZ26_TOP_TILES];  // stationary frame counter (0 = dirty this frame .. 255)
+static uint8_t  s_top_half_bc1[HZ26_TOP_TILES]; // Retain the palette during rolling resends.
 static uint32_t s_refine_cursor[2] = {0, 0};
 static uint16_t s_last_ref_tiles   = 0;
 
@@ -295,7 +296,7 @@ static void handle_control_packet(const uint8_t *buf, int len, const HzSockAddrI
             }
             new_exp = cp->exp_flags;
             new_ref = cp->refine_budget ? cp->refine_budget : 24u;
-            if (cp->top_sampler <= HZ26_SAMPLER_MOVING_EDGE) new_sampler = cp->top_sampler;
+            if (cp->top_sampler <= HZ26_SAMPLER_MOVING_EDGE_STABLE) new_sampler = cp->top_sampler;
         }
 
         uint8_t prev_exp   = s_cfg_pending.exp_flags;
@@ -668,6 +669,7 @@ static int capture_and_stream_screen(
         memset(s_tile_q[screen], 2, num_strips * HZ26_TILES_Y);
         memset(s_tile_text[screen], 0, num_strips * HZ26_TILES_Y);
         memset(s_tile_age[screen], 0, num_strips * HZ26_TILES_Y);
+        if (screen == HZ26_SCREEN_TOP) memset(s_top_half_bc1, 0, sizeof(s_top_half_bc1));
     }
 
     uint8_t qmode  = s_st.quality_mode;
@@ -724,7 +726,10 @@ static int capture_and_stream_screen(
     u64 dma_ticks = 0, scan_ticks = 0, enc_ticks = 0;
     uint16_t dirty_total  = 0;
     uint16_t refine_total = 0;
-    unsigned edge_budget = (!is_bot && !force_all && s_st.top_sampler == HZ26_SAMPLER_MOVING_EDGE) ? 10u : 0u;
+    int retain_edge_detail = !is_bot && s_st.top_sampler == HZ26_SAMPLER_MOVING_EDGE_STABLE;
+    unsigned edge_budget = (!is_bot && !force_all
+                            && (retain_edge_detail || s_st.top_sampler == HZ26_SAMPLER_MOVING_EDGE))
+                           ? 10u : 0u;
     uint8_t  pkt_idx      = (is_bot && strip_begin > 0) ? s_bot_pkt_idx : 0;
     uint8_t  tile_count   = 0;
     uint16_t payload_len  = 0;
@@ -877,10 +882,14 @@ static int capture_and_stream_screen(
                     // Resend unchanged tiles at their current quality without resetting their age.
                     uint8_t tier = s_tile_q[screen][tidx];
                     if (tier < 2u) tile_mode = (tier == 0u) ? 0 : 3;
+                    else if (retain_edge_detail && encode_mode >= 6 && s_top_half_bc1[tidx]) {
+                        tile_mode = 6;
+                    }
                 }
 
                 uint8_t codec = 0;
                 uint16_t elen;
+                unsigned edge_budget_before = edge_budget;
                 if (tile_mode >= 6) {
                     int hfast = (tile_mode == 7) ? ((dp_top >= 24u || qmode == 3) ? 2 : 1) : 0;
                     unsigned *moving_edge_budget =
@@ -906,6 +915,9 @@ static int capture_and_stream_screen(
                     elen = hz26_encode_tile(s_tile_buf, s_tile_enc, tile_mode, &codec);
                 }
                 s_tile_q[screen][tidx] = codec_to_q_tier(codec);
+                if (retain_edge_detail && (dirty_mask[ty] || refinement)) {
+                    s_top_half_bc1[tidx] = (uint8_t)(tile_mode == 6 || edge_budget != edge_budget_before);
+                }
 
                 size_t rec_sz = sizeof(Hz26TileHeader) + elen;
                 if (payload_len + rec_sz > max_body || tile_count == 255) {

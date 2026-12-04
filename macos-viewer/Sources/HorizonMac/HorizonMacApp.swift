@@ -726,8 +726,8 @@ enum HorizonMacEntry {
         let args = CommandLine.arguments
         if args.contains("--bench") {
             if args.contains("--help") {
-                print("HorizonMac --bench [--ip ADDRESS] [--port PORT] [--seconds SECONDS] [--quick] [--allow-core0] [--chunk KB] [--sampler 1|2|3|4|5] [--config LABEL] [--out-dir DIRECTORY]")
-                print("Samplers: 1 = legacy vertical, 2 = two-pixel diagonal, 3 = four-pixel box, 4 = packed diagonal, 5 = moving-edge detail.")
+                print("HorizonMac --bench [--ip ADDRESS] [--port PORT] [--seconds SECONDS] [--quick] [--allow-core0] [--chunk KB] [--sampler 1|2|3|4|5|6] [--config LABEL] [--out-dir DIRECTORY]")
+                print("Samplers: 1 = legacy vertical, 2 = two-pixel diagonal, 3 = four-pixel box, 4 = packed diagonal, 5 = moving-edge detail, 6 = retained moving-edge detail.")
                 print("Pass a matrix label such as Auto-1.4K-Slice+Ref to benchmark a single configuration.")
                 return
             }
@@ -740,7 +740,7 @@ enum HorizonMacEntry {
             if args.contains("--sampler") {
                 guard let value = argVal("--sampler"), let raw = UInt8(value),
                       let explicitSampler = HzTopSampler(rawValue: raw), explicitSampler != .deviceDefault else {
-                    fputs("ERROR: --sampler requires 1, 2, 3, 4, or 5.\n", stderr)
+                    fputs("ERROR: --sampler requires 1, 2, 3, 4, 5, or 6.\n", stderr)
                     Foundation.exit(2)
                 }
                 sampler = explicitSampler
