@@ -262,13 +262,13 @@ uint16_t hz26_encode_half_tile_ex(
 // Returns 1 if high-contrast bimodal dense strokes (subtitles, codec text, dialogue boxes, HUD).
 int hz26_detect_text_half_tile(const uint16_t *half_origin, uint32_t col_stride);
 
-// Single-pass L1-friendly 2x2 anti-aliased strip conversion (8 even cols x 120 rows = 1920 B) + 15-tile hash.
-// Set hash_source_pixels when the dirty table is shared with the full-resolution path.
+// Build an eight-column half strip and 15 tile hashes. The top averages both
+// source columns. The bottom uses its legacy sampler and full-mode dirty hash.
 void hz26_prep_half_strip(
     const uint8_t *strip_raw,
     uint32_t gsp_fmt,
     uint32_t stride_bytes,
-    int hash_source_pixels,
+    int is_bottom,
     uint16_t *out_half_strip,
     uint32_t out_hashes[HZ26_TILES_Y]
 );

@@ -314,27 +314,76 @@ void hz26_convert_raw_tile_2x2_to_rgb565(
     }
 }
 
+static void average_top_column_pair(
+    const uint8_t *left, const uint8_t *right, uint32_t fmt, uint16_t *dst
+) {
+    if (fmt == HZ26_GSP_BGR8 || fmt == HZ26_GSP_RGBA8) {
+        const uint32_t bpp = gsp_fmt_bpp(fmt);
+        const uint32_t blue = (fmt == HZ26_GSP_RGBA8) ? 1u : 0u;
+        left += blue;
+        right += blue;
+        for (uint32_t y = 0; y < HZ26_SCREEN_H / 2u; y++) {
+            // Average at source precision, then quantize the three channels.
+            uint32_t b = left[0] + left[bpp] + right[0] + right[bpp];
+            uint32_t g = left[1] + left[bpp + 1] + right[1] + right[bpp + 1];
+            uint32_t r = left[2] + left[bpp + 2] + right[2] + right[bpp + 2];
+            dst[y] = (uint16_t)(((r & 0x3E0u) << 6) | ((g & 0x3F0u) << 1) | (b >> 5));
+            left += 2u * bpp;
+            right += 2u * bpp;
+        }
+        return;
+    }
+
+    const uint16_t *a = (const uint16_t *)left;
+    const uint16_t *b = (const uint16_t *)right;
+    uint32_t r_shift = (fmt == HZ26_GSP_RGBA4) ? 12u : 11u;
+    uint32_t g_shift = (fmt == HZ26_GSP_RGBA4) ? 8u : (fmt == HZ26_GSP_RGB5A1 ? 6u : 5u);
+    uint32_t b_shift = (fmt == HZ26_GSP_RGBA4) ? 4u : (fmt == HZ26_GSP_RGB5A1 ? 1u : 0u);
+    uint32_t rb_mask = (fmt == HZ26_GSP_RGBA4) ? 15u : 31u;
+    uint32_t g_mask = (fmt == HZ26_GSP_RGBA4) ? 15u : (fmt == HZ26_GSP_RGB5A1 ? 31u : 63u);
+    for (uint32_t y = 0; y < HZ26_SCREEN_H / 2u; y++, a += 2, b += 2) {
+        uint32_t r = (((a[0] >> r_shift) & rb_mask) + ((a[1] >> r_shift) & rb_mask)
+                    + ((b[0] >> r_shift) & rb_mask) + ((b[1] >> r_shift) & rb_mask)) >> 2;
+        uint32_t g = (((a[0] >> g_shift) & g_mask) + ((a[1] >> g_shift) & g_mask)
+                    + ((b[0] >> g_shift) & g_mask) + ((b[1] >> g_shift) & g_mask)) >> 2;
+        uint32_t blue = (((a[0] >> b_shift) & rb_mask) + ((a[1] >> b_shift) & rb_mask)
+                       + ((b[0] >> b_shift) & rb_mask) + ((b[1] >> b_shift) & rb_mask)) >> 2;
+        if (fmt == HZ26_GSP_RGBA4) {
+            r = (r << 1) | (r >> 3);
+            g = (g << 2) | (g >> 2);
+            blue = (blue << 1) | (blue >> 3);
+        } else if (fmt == HZ26_GSP_RGB5A1) {
+            g = (g << 1) | (g >> 4);
+        }
+        dst[y] = (uint16_t)((r << 11) | (g << 5) | blue);
+    }
+}
+
 HZ26_NOINLINE void hz26_prep_half_strip(
     const uint8_t *strip_raw,
     uint32_t gsp_fmt,
     uint32_t stride_bytes,
-    int hash_source_pixels,
+    int is_bottom,
     uint16_t *out_half_strip,
     uint32_t out_hashes[HZ26_TILES_Y]
 ) {
     const uint32_t fmt = gsp_fmt & 7u;
     const uint32_t half_h = HZ26_SCREEN_H / 2u; // 120 rows
 
-    // Pass 1: Linearly convert all 8 even columns (1920 B total -> 100% L1 D-cache resident)
+    // Pass 1: Convert to eight half-resolution columns (1920 bytes).
     for (uint32_t c = 0; c < 8; c++) {
         const uint8_t *src = strip_raw + (c * 2) * stride_bytes;
         uint16_t *dst = out_half_strip + c * half_h;
-        convert_col_2x2_to_rgb565(src, fmt, dst, half_h);
+        if (is_bottom) {
+            convert_col_2x2_to_rgb565(src, fmt, dst, half_h);
+        } else {
+            average_top_column_pair(src, src + stride_bytes, fmt, dst);
+        }
     }
 
     // Bottom can switch between full and half encoding on successive frames.
     // Compare source pixels in both modes to avoid reporting a codec switch as motion.
-    if (hash_source_pixels) {
+    if (is_bottom) {
         hz26_hash_strip_tiles(strip_raw, gsp_fmt, stride_bytes, out_hashes);
         return;
     }

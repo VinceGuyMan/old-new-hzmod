@@ -67,6 +67,48 @@ static void test_all_gsp_pixel_formats(void) {
     printf("[PASS] test_all_gsp_pixel_formats (RGBA8, BGR8, RGB565, RGB5A1, RGBA4)\n");
 }
 
+static void test_top_half_strip_averages_both_columns(void) {
+    static const struct {
+        uint32_t fmt;
+        uint32_t bpp;
+        uint8_t pixels[4][4];  // Red, green, blue, white in source byte order.
+        uint16_t average;
+    } formats[] = {
+        {HZ26_GSP_RGBA8, 4, {{0,0,0,255}, {1,0,255,0}, {2,255,0,0}, {3,255,255,255}}, 0x7bef},
+        {HZ26_GSP_BGR8,  3, {{0,0,255}, {0,255,0}, {255,0,0}, {255,255,255}}, 0x7bef},
+        {HZ26_GSP_RGB565,2, {{0,0xf8}, {0xe0,7}, {0x1f,0}, {255,255}}, 0x7bef},
+        {HZ26_GSP_RGB5A1,2, {{1,0xf8}, {0xc0,7}, {0x3f,0}, {254,255}}, 0x7bcf},
+        {HZ26_GSP_RGBA4, 2, {{1,0xf0}, {2,0x0f}, {0xf3,0}, {0xf4,0xff}}, 0x73ae},
+    };
+    for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
+        _Alignas(4) uint8_t raw[16 * 256 * 4] = {0};
+        _Alignas(4) uint16_t half[8 * (HZ26_SCREEN_H / 2)];
+        uint32_t blank[HZ26_TILES_Y], changed[HZ26_TILES_Y];
+        uint32_t fmt = formats[i].fmt;
+        uint32_t bpp = formats[i].bpp;
+        uint32_t stride = 256 * bpp;
+        hz26_prep_half_strip(raw, fmt, stride, 0, half, blank);
+
+        // Isolate the bottom-right source pixel, in the previously skipped column.
+        uint8_t *penultimate = raw + 14 * stride + (HZ26_SCREEN_H - 2) * bpp;
+        uint8_t *last = penultimate + stride;
+        memcpy(last + bpp, formats[i].pixels[3], bpp);
+        hz26_prep_half_strip(raw, fmt, stride, 0, half, changed);
+        assert(half[sizeof(half) / sizeof(half[0]) - 1] != 0);
+        assert(memcmp(blank, changed, (HZ26_TILES_Y - 1) * sizeof(uint32_t)) == 0);
+        assert(blank[HZ26_TILES_Y - 1] != changed[HZ26_TILES_Y - 1]);
+        hz26_prep_half_strip(raw, fmt, stride, 1, half, changed);
+        assert(half[sizeof(half) / sizeof(half[0]) - 1] == 0);
+
+        memcpy(penultimate, formats[i].pixels[0], bpp);
+        memcpy(penultimate + bpp, formats[i].pixels[1], bpp);
+        memcpy(last, formats[i].pixels[2], bpp);
+        hz26_prep_half_strip(raw, fmt, stride, 0, half, changed);
+        assert(half[sizeof(half) / sizeof(half[0]) - 1] == formats[i].average);
+    }
+    puts("[PASS] test_top_half_strip_averages_both_columns");
+}
+
 static void test_qoi565_roundtrip_all_patterns(void) {
     uint16_t tile[256];
     uint16_t decoded[256];
@@ -244,10 +286,10 @@ static void test_qoi565_roundtrip_all_patterns(void) {
     assert(decoded[0] == 0x1082u && decoded[8] == 0x4228u);
     assert(decoded[8 * 16 + 0] == 0x39E7u && decoded[8 * 16 + 8] == 0x6B6Du);
 
-    // Single-pass L1 half-strip prep + strided encode must match tile-by-tile 2x2 conversion identically
+    // Bottom half-strip prep must still match the legacy tile-by-tile conversion.
     uint16_t half_strip[8 * (HZ26_SCREEN_H / 2)] __attribute__((aligned(4)));
     uint32_t half_hashes[HZ26_TILES_Y];
-    hz26_prep_half_strip(bgr8_strip, HZ26_GSP_BGR8, 240 * 3, 0, half_strip, half_hashes);
+    hz26_prep_half_strip(bgr8_strip, HZ26_GSP_BGR8, 240 * 3, 1, half_strip, half_hashes);
     for (int c = 0; c < 8; c++) {
         for (int y = 0; y < 8; y++) {
             assert(half_strip[c * 120 + y] == half64[c * 8 + y]);
@@ -382,6 +424,7 @@ static void test_protocol_structs(void) {
 int main(void) {
     test_protocol_structs();
     test_all_gsp_pixel_formats();
+    test_top_half_strip_averages_both_columns();
     test_qoi565_roundtrip_all_patterns();
     test_dirty_tile_and_udp_loss_resilience();
     printf("ALL HZ26 CODEC & PROTOCOL TESTS PASSED!\n");
