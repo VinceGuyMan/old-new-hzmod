@@ -94,6 +94,7 @@ typedef enum {
     HZ26_SAMPLER_VERTICAL = 1,
     HZ26_SAMPLER_DIAGONAL = 2,
     HZ26_SAMPLER_BOX      = 3,
+    HZ26_SAMPLER_DIAGONAL_PACKED = 4, // Same pixels as diagonal, packed BGR8 kernel.
 } Hz26TopSampler;
 #define HZ26_TELEM_SAMPLER_SHIFT 4u
 

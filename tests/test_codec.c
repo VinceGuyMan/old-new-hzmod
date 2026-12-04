@@ -116,6 +116,28 @@ static void test_top_half_strip_samplers(void) {
     puts("[PASS] test_top_half_strip_samplers");
 }
 
+static void test_packed_diagonal_matches_scalar(void) {
+    _Alignas(4) uint8_t raw[16 * 256 * 3 + 4];
+    _Alignas(4) uint16_t scalar[8 * (HZ26_SCREEN_H / 2)], packed[8 * (HZ26_SCREEN_H / 2)];
+    uint32_t scalar_hashes[HZ26_TILES_Y], packed_hashes[HZ26_TILES_Y];
+    uint32_t value = 0x5EED1234u;
+    for (uint32_t sample = 0; sample < 32; sample++) {
+        uint32_t stride = HZ26_SCREEN_H * 3 + (sample % 12);
+        const uint8_t *source = raw + sample % 4;
+        for (size_t i = 0; i < sizeof(raw); i++) {
+            value = value * 1664525u + 1013904223u;
+            raw[i] = (uint8_t)(value >> 24);
+        }
+        hz26_prep_half_strip(source, HZ26_GSP_BGR8, stride, 0, HZ26_SAMPLER_DIAGONAL,
+                             scalar, scalar_hashes);
+        hz26_prep_half_strip(source, HZ26_GSP_BGR8, stride, 0, HZ26_SAMPLER_DIAGONAL_PACKED,
+                             packed, packed_hashes);
+        assert(memcmp(scalar, packed, sizeof(scalar)) == 0);
+        assert(memcmp(scalar_hashes, packed_hashes, sizeof(scalar_hashes)) == 0);
+    }
+    puts("[PASS] test_packed_diagonal_matches_scalar");
+}
+
 static void test_qoi565_roundtrip_all_patterns(void) {
     uint16_t tile[256];
     uint16_t decoded[256];
@@ -434,6 +456,7 @@ int main(void) {
     test_protocol_structs();
     test_all_gsp_pixel_formats();
     test_top_half_strip_samplers();
+    test_packed_diagonal_matches_scalar();
     test_qoi565_roundtrip_all_patterns();
     test_dirty_tile_and_udp_loss_resilience();
     printf("ALL HZ26 CODEC & PROTOCOL TESTS PASSED!\n");

@@ -335,6 +335,41 @@ static inline __attribute__((always_inline)) void average_top_columns_8bit(
     }
 }
 
+static inline uint32_t load_aligned_word(const uint8_t *src) {
+    uint32_t word;
+    memcpy(&word, __builtin_assume_aligned(src, sizeof(word)), sizeof(word));
+    return word;
+}
+
+static inline uint16_t diagonal_bgr_to_rgb565(uint32_t left, uint32_t right) {
+    uint32_t mean;
+#if HZ26_HAS_ARMV6_ASM
+    // Halve each byte independently so neither carries nor an unused byte
+    // can affect the three color components.
+    __asm__("uhadd8 %0, %1, %2" : "=r"(mean) : "r"(left), "r"(right));
+#else
+    mean = (left & right) + (((left ^ right) & 0xFEFEFEFEu) >> 1);
+#endif
+    return (uint16_t)(((mean >> 8) & 0xF800u)
+                    | ((mean >> 5) & 0x07E0u) | ((mean >> 3) & 0x1Fu));
+}
+
+static void sample_diagonal_bgr8_packed(
+    const uint8_t *left, const uint8_t *right, uint16_t *dst
+) {
+    for (uint32_t y = 0; y < HZ26_SCREEN_H / 2u; y += 2, left += 12, right += 12) {
+        // Each 12-byte group is four BGR pixels. Select pixels 0 and 2 from
+        // the left column, and pixels 1 and 3 from the right column.
+        uint32_t left_even = load_aligned_word(left);
+        uint32_t right_odd = (load_aligned_word(right) >> 24) | (load_aligned_word(right + 4) << 8);
+        dst[y] = diagonal_bgr_to_rgb565(left_even, right_odd);
+
+        left_even = (load_aligned_word(left + 4) >> 16) | (load_aligned_word(left + 8) << 16);
+        right_odd = load_aligned_word(right + 8) >> 8;
+        dst[y + 1] = diagonal_bgr_to_rgb565(left_even, right_odd);
+    }
+}
+
 static void average_top_columns_16bit(
     const uint8_t *left, const uint8_t *right, uint32_t fmt, int box, uint16_t *dst
 ) {
@@ -393,13 +428,18 @@ HZ26_NOINLINE void hz26_prep_half_strip(
     const uint32_t fmt = gsp_fmt & 7u;
     const uint32_t half_h = HZ26_SCREEN_H / 2u; // 120 rows
     int use_both_columns = !is_bottom && (top_sampler == HZ26_SAMPLER_DIAGONAL
-                                         || top_sampler == HZ26_SAMPLER_BOX);
+                                         || top_sampler == HZ26_SAMPLER_BOX
+                                         || top_sampler == HZ26_SAMPLER_DIAGONAL_PACKED);
+    int packed_diagonal = use_both_columns && top_sampler == HZ26_SAMPLER_DIAGONAL_PACKED
+                         && fmt == HZ26_GSP_BGR8 && (((uintptr_t)strip_raw | stride_bytes) & 3u) == 0;
 
     // Pass 1: Convert to eight half-resolution columns (1920 bytes).
     for (uint32_t c = 0; c < 8; c++) {
         const uint8_t *src = strip_raw + (c * 2) * stride_bytes;
         uint16_t *dst = out_half_strip + c * half_h;
-        if (use_both_columns) {
+        if (packed_diagonal) {
+            sample_diagonal_bgr8_packed(src, src + stride_bytes, dst);
+        } else if (use_both_columns) {
             sample_top_column_pair(src, src + stride_bytes, fmt, top_sampler == HZ26_SAMPLER_BOX, dst);
         } else {
             convert_col_2x2_to_rgb565(src, fmt, dst, half_h);

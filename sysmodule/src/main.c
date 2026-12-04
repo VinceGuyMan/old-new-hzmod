@@ -295,7 +295,7 @@ static void handle_control_packet(const uint8_t *buf, int len, const HzSockAddrI
             }
             new_exp = cp->exp_flags;
             new_ref = cp->refine_budget ? cp->refine_budget : 24u;
-            if (cp->top_sampler <= HZ26_SAMPLER_BOX) new_sampler = cp->top_sampler;
+            if (cp->top_sampler <= HZ26_SAMPLER_DIAGONAL_PACKED) new_sampler = cp->top_sampler;
         }
 
         uint8_t prev_exp   = s_cfg_pending.exp_flags;
