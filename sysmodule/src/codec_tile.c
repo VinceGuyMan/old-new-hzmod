@@ -1238,7 +1238,7 @@ HZ26_NOINLINE uint16_t hz26_encode_half_tile_ex(
     uint32_t deltaLR = (meanL >= meanR) ? (meanL - meanR) : (meanR - meanL);
 
     int turbo = (fast_btc >= 2);
-    uint32_t hi_span   = turbo ? 148u : 132u;
+    uint32_t hi_span   = turbo ? 132u : 112u;
     uint32_t med_span  = turbo ?  96u :  62u;
     uint32_t med_delta = turbo ?  24u :  12u;
 
