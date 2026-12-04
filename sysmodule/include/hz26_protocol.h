@@ -89,6 +89,14 @@ typedef enum {
 
 #define HZ26_BOT_DIV_SMART      0xFF // Only send Bottom when dirty tiles change (crisp full-res, 0 B/s idle!)
 
+typedef enum {
+    HZ26_SAMPLER_DEFAULT  = 0, // Legacy client, use vertical and leave the telemetry byte unchanged.
+    HZ26_SAMPLER_VERTICAL = 1,
+    HZ26_SAMPLER_DIAGONAL = 2,
+    HZ26_SAMPLER_BOX      = 3,
+} Hz26TopSampler;
+#define HZ26_TELEM_SAMPLER_SHIFT 4u
+
 typedef struct __attribute__((packed)) {
     uint8_t  magic;         // HZ26_CTRL_MAGIC (0x5A)
     uint8_t  cmd;           // HZ26_CTRL_CMD_*
@@ -101,7 +109,7 @@ typedef struct __attribute__((packed)) {
     uint8_t  udp_chunk_kb;  // 0 = legacy 1400 B, 1..8 => min(N*1024, 8000) B datagrams
     uint8_t  exp_flags;     // HZ26_EXP_* runtime feature mask
     uint8_t  refine_budget; // max refinement tiles per top frame (0 = default 24)
-    uint8_t  reserved;
+    uint8_t  top_sampler;   // Hz26TopSampler, formerly reserved
 } Hz26ControlPacket;
 
 // 16-byte UDP Datagram Header (followed by `tile_count` Hz26TileRecord items,
@@ -141,7 +149,7 @@ typedef struct __attribute__((packed)) {
     uint32_t sleep_us;      // breather sleep this loop (microseconds)
     uint16_t refine_tiles;  // refinement tiles sent this frame
     uint8_t  core0_active;  // 1 if core-0 encoder thread is running
-    uint8_t  chunk_kb;      // effective datagram size / 1024 (1..7, 0 => legacy 1400B)
+    uint8_t  chunk_kb;      // low nibble: datagram KiB, high nibble: selected Hz26TopSampler
 } Hz26TelemetryExt;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -262,13 +270,14 @@ uint16_t hz26_encode_half_tile_ex(
 // Returns 1 if high-contrast bimodal dense strokes (subtitles, codec text, dialogue boxes, HUD).
 int hz26_detect_text_half_tile(const uint16_t *half_origin, uint32_t col_stride);
 
-// Build an eight-column half strip and 15 tile hashes. The top averages both
-// source columns. The bottom uses its legacy sampler and full-mode dirty hash.
+// Build an eight-column half strip and 15 tile hashes. The bottom always
+// uses the vertical sampler and shares its dirty hash with full mode.
 void hz26_prep_half_strip(
     const uint8_t *strip_raw,
     uint32_t gsp_fmt,
     uint32_t stride_bytes,
     int is_bottom,
+    Hz26TopSampler top_sampler,
     uint16_t *out_half_strip,
     uint32_t out_hashes[HZ26_TILES_Y]
 );

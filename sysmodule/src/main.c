@@ -138,6 +138,7 @@ typedef struct {
     volatile uint16_t chunk_bytes;
     volatile uint8_t  exp_flags;
     volatile uint8_t  refine_budget;
+    volatile uint8_t  top_sampler;
     volatile uint32_t force_kf_gen[2];
 } ControlConfig;
 
@@ -163,6 +164,7 @@ typedef struct {
     uint16_t     chunk_bytes;       // 1400 legacy .. 8000 jumbo
     uint8_t      exp_flags;         // HZ26_EXP_* bitmask
     uint8_t      refine_budget;     // max refinement tiles per top frame (default 24)
+    uint8_t      top_sampler;
     uint8_t      force_keyframe[2]; // per-screen full refresh flag
     uint16_t     frame_id[2];
     uint16_t     seq_global;
@@ -285,6 +287,7 @@ static void handle_control_packet(const uint8_t *buf, int len, const HzSockAddrI
         uint16_t new_chunk = HZ26_UDP_MAX_PACKET;
         uint8_t  new_exp   = 0;
         uint8_t  new_ref   = 24;
+        uint8_t  new_sampler = HZ26_SAMPLER_DEFAULT;
         if (len >= (int)sizeof(Hz26ControlPacket)) {
             if (cp->udp_chunk_kb >= 1) {
                 uint32_t kb_bytes = (uint32_t)cp->udp_chunk_kb * 1024u;
@@ -292,6 +295,7 @@ static void handle_control_packet(const uint8_t *buf, int len, const HzSockAddrI
             }
             new_exp = cp->exp_flags;
             new_ref = cp->refine_budget ? cp->refine_budget : 24u;
+            if (cp->top_sampler <= HZ26_SAMPLER_BOX) new_sampler = cp->top_sampler;
         }
 
         uint8_t prev_exp   = s_cfg_pending.exp_flags;
@@ -305,6 +309,7 @@ static void handle_control_packet(const uint8_t *buf, int len, const HzSockAddrI
         s_cfg_pending.chunk_bytes   = new_chunk;
         s_cfg_pending.exp_flags     = new_exp;
         s_cfg_pending.refine_budget = new_ref;
+        s_cfg_pending.top_sampler   = new_sampler;
 
         if ((new_exp & HZ26_EXP_BIG_SNDBUF) && !(prev_exp & HZ26_EXP_BIG_SNDBUF) && s_udp_fd >= 0) {
             int snd = 32768;
@@ -773,7 +778,8 @@ static int capture_and_stream_screen(
 
             // 3. Single-pass 2x2 L1 strip conversion + hash (Half-Block) or full-res linear hash
             if (encode_mode >= 6) {
-                hz26_prep_half_strip(strip_ptr, gsp_fmt, stride, is_bot, s_strip_rgb565, strip_hashes);
+                hz26_prep_half_strip(strip_ptr, gsp_fmt, stride, is_bot, s_st.top_sampler,
+                                     s_strip_rgb565, strip_hashes);
             } else {
                 hz26_hash_strip_tiles(strip_ptr, gsp_fmt, stride, strip_hashes);
             }
@@ -976,7 +982,8 @@ static int capture_and_stream_screen(
     telem_ext.sleep_us     = s_last_sleep_us;
     telem_ext.refine_tiles = tot_ref;
     telem_ext.core0_active = (uint8_t)(s_core0_active ? 1 : 0);
-    telem_ext.chunk_kb     = (uint8_t)(eff_chunk / 1024u);
+    telem_ext.chunk_kb     = (uint8_t)((eff_chunk / 1024u)
+                                    | (s_st.top_sampler << HZ26_TELEM_SAMPLER_SHIFT));
 
     uint8_t eof_flags = (uint8_t)(base_flags | HZ26_FLAG_END_OF_FRAME | HZ26_FLAG_HAS_TELEMETRY | HZ26_FLAG_TELEM_V2);
     flush_udp_packet(screen, (uint8_t)gsp_fmt, &pkt_idx, eof_flags,
@@ -995,6 +1002,12 @@ static void sync_cfg_to_encoder(void) {
     s_st.chunk_bytes   = s_cfg_pending.chunk_bytes;
     s_st.exp_flags     = s_cfg_pending.exp_flags;
     s_st.refine_budget = s_cfg_pending.refine_budget;
+    uint8_t top_sampler = s_cfg_pending.top_sampler;
+    if (s_st.top_sampler != top_sampler) {
+        s_st.top_sampler = top_sampler;
+        // The reduced pixels supply the top dirty hashes. Start a new baseline.
+        s_st.force_keyframe[HZ26_SCREEN_TOP] = 1;
+    }
     for (int i = 0; i < 2; i++) {
         u32 g = s_cfg_pending.force_kf_gen[i];
         if (s_handled_kf_gen[i] != g) {
