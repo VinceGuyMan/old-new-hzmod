@@ -153,6 +153,8 @@ static void test_moving_edge_budget(void) {
     assert(original == 16 && budget == 0 && promoted != original);
     assert(codec == HZ26_TILE_HALF_BLOCK && hz26_decode_tile(detailed, promoted, codec, decoded));
     assert(decoded[5 * 16 + 8] < decoded[6 * 16 + 8]);
+    uint16_t resent = hz26_encode_half_tile_ex(tile, 8, unchanged, 0, &codec, NULL);
+    assert(resent == promoted && memcmp(detailed, unchanged, promoted) == 0);
     uint16_t after = hz26_encode_half_tile_motion(tile, 8, unchanged, 1, &codec, NULL, &budget);
     assert(after == original && memcmp(regular, unchanged, original) == 0);
 
