@@ -313,6 +313,12 @@ public final class HzFramebufferStore: @unchecked Sendable {
 
 @MainActor
 public final class HzStreamController: ObservableObject {
+    private struct AdaptiveMeasurement: Sendable {
+        var enabled = false
+        var generation: UInt64 = 0
+        var cadence = HzTopCadenceWindow()
+    }
+
     @Published public var hostIP: String = "10.0.0.169"
     @Published public var protocolMode: HzProtocolMode = .hz2026UDP
     @Published public var qualityMode: HzQualityMode = .autoAdaptive
@@ -320,6 +326,8 @@ public final class HzStreamController: ObservableObject {
     @Published public var packetSize: HzPacketSize = .auto
     @Published public var topSampler: HzTopSampler = .deviceDefault
     @Published public var refinementEnabled: Bool = true
+    @Published public var adaptiveDetailEnabled: Bool = false
+    @Published public private(set) var adaptiveDetailLevel: HzAdaptiveDetail.Level?
     @Published public var slicedBottomEnabled: Bool = true
     @Published public var smoothPacingEnabled: Bool = false
     @Published public var temporalCleanEnabled: Bool = true
@@ -332,6 +340,9 @@ public final class HzStreamController: ObservableObject {
     @Published public var stats = HzLiveStats()
 
     public var includeBottomScreen: Bool { bottomOnlyFocus || bottomMode.isEnabled }
+    public var supportsAdaptiveDetail: Bool {
+        protocolMode == .hz2026UDP && qualityMode == .autoAdaptive && !bottomOnlyFocus
+    }
 
     public let framebuffer = HzFramebufferStore()
 
@@ -345,6 +356,8 @@ public final class HzStreamController: ObservableObject {
     private var statsTimer: Timer?
     private var keepaliveTimer: Timer?
     private var sessionLogTick: Int = 0
+    private var adaptiveDetail = HzAdaptiveDetail()
+    private let adaptiveMeasurement = OSAllocatedUnfairLock(initialState: AdaptiveMeasurement())
 
     // Counters protected on netQueue
     private var bytesWindow: Int = 0
@@ -410,6 +423,7 @@ public final class HzStreamController: ObservableObject {
         tcpTask = nil
 
         isConnected = false
+        syncAdaptiveDetailMonitoring()
         stats.statusText = "Disconnected"
         stats.fpsTop = 0
         stats.fpsBot = 0
@@ -485,9 +499,20 @@ public final class HzStreamController: ObservableObject {
 
     private func currentExpFlags() -> UInt8 {
         var f: UInt8 = 0
-        if refinementEnabled   { f |= HzConstants.expRefinement }
+        if adaptiveDetailLevel.map({ $0 != .performance }) ?? refinementEnabled {
+            f |= HzConstants.expRefinement
+        }
         if slicedBottomEnabled { f |= HzConstants.expSlicedBot }
         return f
+    }
+
+    // Only the still-sweep budget is adjustable independently of the text pass.
+    private var refinementBudget: UInt8 {
+        switch adaptiveDetailLevel {
+        case .balanced: return 8
+        case .quality: return 20
+        case .performance, nil: return 24
+        }
     }
 
     private func makeStreamStartPacket() -> Data {
@@ -500,16 +525,45 @@ public final class HzStreamController: ObservableObject {
             bottomDiv: div,
             udpChunkKB: packetSize.wireChunkKB,
             expFlags: currentExpFlags(),
-            refineBudget: 24,
+            refineBudget: refinementBudget,
             topSampler: topSampler
         )
     }
 
     public func pushSettingsUpdate() {
         framebuffer.setSmoothPacing(smoothPacingEnabled)
+        syncAdaptiveDetailMonitoring()
         guard isConnected, protocolMode == .hz2026UDP else { return }
         let botOnly = bottomOnlyFocus
         netQueue.async { [weak self] in self?.latestBottomOnly = botOnly }
+        transmitStreamSettings()
+    }
+
+    private func syncAdaptiveDetailMonitoring() {
+        let enabled = isConnected && !isBenchmarking && supportsAdaptiveDetail && adaptiveDetailEnabled
+        let changed = adaptiveMeasurement.withLock { state in
+            guard state.enabled != enabled else { return false }
+            state.enabled = enabled
+            state.generation &+= 1
+            state.cadence = HzTopCadenceWindow()
+            return true
+        }
+        if changed {
+            adaptiveDetail = HzAdaptiveDetail()
+            adaptiveDetailLevel = enabled ? adaptiveDetail.level : nil
+        }
+    }
+
+    private func updateAdaptiveDetail(_ sample: HzAdaptiveDetail.Sample, generation: UInt64) {
+        guard let previous = adaptiveDetailLevel,
+              adaptiveMeasurement.withLock({ $0.enabled && $0.generation == generation }) else { return }
+        let next = adaptiveDetail.observe(sample)
+        guard next != previous else { return }
+        adaptiveDetailLevel = next
+        transmitStreamSettings()
+    }
+
+    private func transmitStreamSettings() {
         // Send 2x UDP burst so setting changes never get lost on 2.4 GHz Wi-Fi
         sendUdpControl(makeStreamStartPacket())
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
@@ -571,14 +625,16 @@ public final class HzStreamController: ObservableObject {
         inet_pton(AF_INET, host, &remote.sin_addr)
         self.targetAddr = remote
         self.udpFd = fd
+        syncAdaptiveDetailMonitoring()
 
         let botOnly = bottomOnlyFocus
         netQueue.async { [weak self] in
             self?.latestBottomOnly = botOnly
             self?.latestTelem = HzTelemetry()
         }
+        let measurement = adaptiveMeasurement
         let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: netQueue)
-        src.setEventHandler { [weak self] in
+        src.setEventHandler { [weak self, measurement] in
             guard let self else { return }
             let cap = self.udpRecvBuf.count
             while true {
@@ -611,6 +667,21 @@ public final class HzStreamController: ObservableObject {
                             self.topFramesWindow += 1
                             let denom = isInterlaced ? 188.0 : Double(HzConstants.topTiles)
                             self.latestDirtyPct = min(100.0, Double(parsed.dirtyTotal) * 100.0 / denom)
+                            let dirtyPercent = self.latestDirtyPct
+                            let receivedNs = DispatchTime.now().uptimeNanoseconds
+                            let sampled = measurement.withLock { state -> (HzAdaptiveDetail.Sample, UInt64)? in
+                                guard state.enabled, let sample = state.cadence.record(
+                                    frameId: parsed.frameId, timestampNs: receivedNs,
+                                    isKeyframe: (parsed.flags & HzConstants.flagKeyframe) != 0,
+                                    dirtyPercent: dirtyPercent
+                                ) else { return nil }
+                                return (sample, state.generation)
+                            }
+                            if let (sample, generation) = sampled {
+                                Task { @MainActor [weak self] in
+                                    self?.updateAdaptiveDetail(sample, generation: generation)
+                                }
+                            }
                             if let t = parsed.telemetry { self.latestTelem = t }
                             self.latestInterlaced = isInterlaced
                         }

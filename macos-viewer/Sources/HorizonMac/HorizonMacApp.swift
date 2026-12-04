@@ -82,6 +82,7 @@ struct MainView: View {
         .onChange(of: controller.bottomMode) { _, _ in controller.pushSettingsUpdate() }
         .onChange(of: controller.packetSize) { _, _ in controller.pushSettingsUpdate() }
         .onChange(of: controller.topSampler) { _, _ in controller.pushSettingsUpdate() }
+        .onChange(of: controller.adaptiveDetailEnabled) { _, _ in controller.pushSettingsUpdate() }
         .onChange(of: controller.refinementEnabled) { _, _ in controller.pushSettingsUpdate() }
         .onChange(of: controller.slicedBottomEnabled) { _, _ in controller.pushSettingsUpdate() }
         .onChange(of: controller.smoothPacingEnabled) { _, _ in controller.pushSettingsUpdate() }
@@ -367,7 +368,15 @@ struct MainView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 7) {
+                        Toggle("Adaptive Detail", isOn: $controller.adaptiveDetailEnabled)
+                            .disabled(!controller.supportsAdaptiveDetail || controller.isBenchmarking)
+                            .help("Adjust still-tile sharpening for a 30 FPS target in Auto Smart")
+                        if let level = controller.adaptiveDetailLevel {
+                            LabeledContent("Priority", value: detailPriority(level))
+                                .foregroundStyle(.secondary)
+                        }
                         Toggle("Sharpen Still", isOn: $controller.refinementEnabled)
+                            .disabled(controller.adaptiveDetailEnabled && controller.supportsAdaptiveDetail)
                             .help("Progressively refine non-dirty tiles up to lossless QOI / BC1")
                         Toggle("Sliced Bottom", isOn: $controller.slicedBottomEnabled)
                             .help("Capture 2–4/20 bottom strips per loop to eliminate periodic hitches")
@@ -420,6 +429,14 @@ struct MainView: View {
                 }
             }
             .padding(10)
+        }
+    }
+
+    private func detailPriority(_ level: HzAdaptiveDetail.Level) -> String {
+        switch level {
+        case .performance: "Frame rate"
+        case .balanced: "Balanced"
+        case .quality: "Image detail"
         }
     }
 
