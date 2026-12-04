@@ -138,6 +138,34 @@ static void test_packed_diagonal_matches_scalar(void) {
     puts("[PASS] test_packed_diagonal_matches_scalar");
 }
 
+static void test_moving_edge_budget(void) {
+    uint16_t tile[64], decoded[256];
+    uint8_t regular[64], detailed[64], unchanged[64], codec;
+    for (unsigned x = 0; x < 8; x++) {
+        for (unsigned y = 0; y < 8; y++) {
+            // A coherent medium-contrast vertical edge with mild shading.
+            tile[x * 8 + y] = (uint16_t)((x < 3 ? 10u + y : 36u + y) << 5);
+        }
+    }
+    uint16_t original = hz26_encode_half_tile_ex(tile, 8, regular, 1, &codec, NULL);
+    unsigned budget = 1;
+    uint16_t promoted = hz26_encode_half_tile_motion(tile, 8, detailed, 1, &codec, NULL, &budget);
+    assert(original == 16 && budget == 0 && promoted != original);
+    assert(codec == HZ26_TILE_HALF_BLOCK && hz26_decode_tile(detailed, promoted, codec, decoded));
+    assert(decoded[5 * 16 + 8] < decoded[6 * 16 + 8]);
+    uint16_t after = hz26_encode_half_tile_motion(tile, 8, unchanged, 1, &codec, NULL, &budget);
+    assert(after == original && memcmp(regular, unchanged, original) == 0);
+
+    // A single bright point should keep the regular mode.
+    memset(tile, 0, sizeof(tile));
+    tile[3 * 8 + 3] = 36u << 5;
+    original = hz26_encode_half_tile_ex(tile, 8, regular, 1, &codec, NULL);
+    budget = 1;
+    after = hz26_encode_half_tile_motion(tile, 8, unchanged, 1, &codec, NULL, &budget);
+    assert(budget == 1 && after == original && memcmp(regular, unchanged, original) == 0);
+    puts("[PASS] test_moving_edge_budget");
+}
+
 static void test_qoi565_roundtrip_all_patterns(void) {
     uint16_t tile[256];
     uint16_t decoded[256];
@@ -457,6 +485,7 @@ int main(void) {
     test_all_gsp_pixel_formats();
     test_top_half_strip_samplers();
     test_packed_diagonal_matches_scalar();
+    test_moving_edge_budget();
     test_qoi565_roundtrip_all_patterns();
     test_dirty_tile_and_udp_loss_resilience();
     printf("ALL HZ26 CODEC & PROTOCOL TESTS PASSED!\n");

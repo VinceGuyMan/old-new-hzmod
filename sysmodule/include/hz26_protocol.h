@@ -95,6 +95,7 @@ typedef enum {
     HZ26_SAMPLER_DIAGONAL = 2,
     HZ26_SAMPLER_BOX      = 3,
     HZ26_SAMPLER_DIAGONAL_PACKED = 4, // Same pixels as diagonal, packed BGR8 kernel.
+    HZ26_SAMPLER_MOVING_EDGE = 5, // Vertical sampling with bounded edge detail.
 } Hz26TopSampler;
 #define HZ26_TELEM_SAMPLER_SHIFT 4u
 
@@ -265,6 +266,17 @@ uint16_t hz26_encode_half_tile_ex(
     int fast_btc,
     uint8_t *out_codec,
     uint8_t *out_is_text
+);
+
+// edge_budget is optional and is decremented only for a promoted tile.
+uint16_t hz26_encode_half_tile_motion(
+    const uint16_t *half_origin,
+    uint32_t col_stride,
+    uint8_t *out_buf,
+    int fast_btc,
+    uint8_t *out_codec,
+    uint8_t *out_is_text,
+    unsigned *edge_budget
 );
 
 // Fast universal text/caption/UI stroke detector on an 8x8 half-tile inside the L1 half-strip.

@@ -295,7 +295,7 @@ static void handle_control_packet(const uint8_t *buf, int len, const HzSockAddrI
             }
             new_exp = cp->exp_flags;
             new_ref = cp->refine_budget ? cp->refine_budget : 24u;
-            if (cp->top_sampler <= HZ26_SAMPLER_DIAGONAL_PACKED) new_sampler = cp->top_sampler;
+            if (cp->top_sampler <= HZ26_SAMPLER_MOVING_EDGE) new_sampler = cp->top_sampler;
         }
 
         uint8_t prev_exp   = s_cfg_pending.exp_flags;
@@ -724,6 +724,7 @@ static int capture_and_stream_screen(
     u64 dma_ticks = 0, scan_ticks = 0, enc_ticks = 0;
     uint16_t dirty_total  = 0;
     uint16_t refine_total = 0;
+    unsigned edge_budget = (!is_bot && !force_all && s_st.top_sampler == HZ26_SAMPLER_MOVING_EDGE) ? 10u : 0u;
     uint8_t  pkt_idx      = (is_bot && strip_begin > 0) ? s_bot_pkt_idx : 0;
     uint8_t  tile_count   = 0;
     uint16_t payload_len  = 0;
@@ -882,10 +883,14 @@ static int capture_and_stream_screen(
                 uint16_t elen;
                 if (tile_mode >= 6) {
                     int hfast = (tile_mode == 7) ? ((dp_top >= 24u || qmode == 3) ? 2 : 1) : 0;
-                    elen = hz26_encode_half_tile_ex(
+                    unsigned *moving_edge_budget =
+                        (hfast && edge_budget && dirty_mask[ty] && s_tile_q[screen][tidx] == 2u)
+                        ? &edge_budget : NULL;
+                    elen = hz26_encode_half_tile_motion(
                         s_strip_rgb565 + ty * 8u, HZ26_SCREEN_H / 2u,
                         s_tile_enc, hfast, &codec,
-                        (!is_bot && dirty_mask[ty]) ? &s_tile_text[screen][tidx] : NULL
+                        (!is_bot && dirty_mask[ty]) ? &s_tile_text[screen][tidx] : NULL,
+                        moving_edge_budget
                     );
                 } else {
                     if (bulk_converted) {

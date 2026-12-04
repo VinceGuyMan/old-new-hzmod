@@ -78,6 +78,7 @@ public enum HzTopSampler: UInt8, CaseIterable, Identifiable, Sendable {
     case diagonal = 2
     case box = 3
     case diagonalPacked = 4
+    case movingEdge = 5
 
     public var id: UInt8 { rawValue }
     public var label: String {
@@ -87,6 +88,7 @@ public enum HzTopSampler: UInt8, CaseIterable, Identifiable, Sendable {
         case .diagonal: return "Two-Pixel Diagonal"
         case .box: return "Four-Pixel Box"
         case .diagonalPacked: return "Two-Pixel Diagonal (Packed)"
+        case .movingEdge: return "Moving Edge Detail"
         }
     }
 }

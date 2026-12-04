@@ -1254,13 +1254,47 @@ HZ26_NOINLINE int hz26_detect_text_half_tile(const uint16_t *half_origin, uint32
     return detect_text_from_luma8x8(ym, minY, maxY);
 }
 
-HZ26_NOINLINE uint16_t hz26_encode_half_tile_ex(
+static uint16_t encode_half_bc1(const uint16_t *half_origin, uint32_t col_stride, uint8_t *out_buf) {
+    uint8_t flags = 0;
+    uint32_t pos = 1;
+    for (uint32_t bx = 0; bx < 2; bx++) {
+        const uint16_t *col_base = half_origin + (bx * 4) * col_stride;
+        for (uint32_t by = 0; by < 2; by++) {
+            if (bc1_encode_4x4_block(col_base + by * 4, col_stride, out_buf, &pos)) {
+                flags |= (uint8_t)(1u << (bx * 2 + by));
+            }
+        }
+    }
+    out_buf[0] = flags;
+    return (uint16_t)pos;
+}
+
+static inline int parallel_luma_steps(int a, int b) {
+    return (a >= 24 && b >= 24) || (a <= -24 && b <= -24);
+}
+
+static int has_coherent_edge(const uint16_t *luma) {
+    // Two adjacent, same-direction luma steps distinguish a contour from
+    // a lone bright sample. Probe the middle and one off-center band.
+    for (uint32_t k = 0; k < 7; k++) {
+        for (uint32_t band = 2; band <= 5; band += 3) {
+            const uint16_t *row = luma + k * 8u + band;
+            if (parallel_luma_steps(row[8] - row[0], row[9] - row[1])) return 1;
+            const uint16_t *col = luma + band * 8u + k;
+            if (parallel_luma_steps(col[1] - col[0], col[9] - col[8])) return 1;
+        }
+    }
+    return 0;
+}
+
+HZ26_NOINLINE uint16_t hz26_encode_half_tile_motion(
     const uint16_t *half_origin,
     uint32_t col_stride,
     uint8_t *out_buf,
     int fast_btc,
     uint8_t *out_codec,
-    uint8_t *out_is_text
+    uint8_t *out_is_text,
+    unsigned *edge_budget
 ) {
     *out_codec = HZ26_TILE_HALF_BLOCK;
     if (out_is_text) *out_is_text = 0;
@@ -1281,19 +1315,7 @@ HZ26_NOINLINE uint16_t hz26_encode_half_tile_ex(
             write_u16_le(out_buf, p0);
             return 2;
         }
-        uint8_t flags = 0x00u;
-        uint32_t pos = 1;
-        for (uint32_t bx = 0; bx < 2; bx++) {
-            const uint16_t *col_base = half_origin + (bx * 4) * col_stride;
-            for (uint32_t by = 0; by < 2; by++) {
-                uint32_t bidx = bx * 2 + by;
-                if (bc1_encode_4x4_block(col_base + by * 4, col_stride, out_buf, &pos)) {
-                    flags |= (uint8_t)(1u << bidx);
-                }
-            }
-        }
-        out_buf[0] = flags;
-        return (uint16_t)pos;
+        return encode_half_bc1(half_origin, col_stride, out_buf);
     }
 
     // Fast Max-FPS Half-BTC: single-pass 64-px stats -> 2B solid / 12B 8x8 / 16B Dual-4x8 / crisp 4x4
@@ -1373,6 +1395,11 @@ HZ26_NOINLINE uint16_t hz26_encode_half_tile_ex(
         return (uint16_t)pos;
     }
 
+    if (edge_budget && *edge_budget && spanY >= 48u && has_coherent_edge(ym)) {
+        --*edge_budget;
+        return encode_half_bc1(half_origin, col_stride, out_buf);
+    }
+
     // Medium contrast or left/right illumination gradient -> Dual 4x8 Half-BTC (4 colors -> 16B wire!)
     if (spanY >= med_span || deltaLR >= med_delta) {
         uint16_t c0L = 0, c1L = 0, c0R = 0, c1R = 0;
@@ -1414,6 +1441,18 @@ HZ26_NOINLINE uint16_t hz26_encode_half_tile_ex(
     write_u32_le(out_buf + 4, bitsL);
     write_u32_le(out_buf + 8, bitsR);
     return 12;
+}
+
+uint16_t hz26_encode_half_tile_ex(
+    const uint16_t *half_origin,
+    uint32_t col_stride,
+    uint8_t *out_buf,
+    int fast_btc,
+    uint8_t *out_codec,
+    uint8_t *out_is_text
+) {
+    return hz26_encode_half_tile_motion(half_origin, col_stride, out_buf, fast_btc,
+                                       out_codec, out_is_text, NULL);
 }
 
 uint16_t hz26_encode_half_tile_strided(
