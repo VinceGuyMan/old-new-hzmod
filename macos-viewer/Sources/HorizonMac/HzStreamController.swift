@@ -1,0 +1,891 @@
+import Foundation
+import CoreGraphics
+import ImageIO
+import Network
+import HzCore
+import os
+
+public enum HzProtocolMode: String, CaseIterable, Identifiable {
+    case hz2026UDP = "HzMod 2026 (UDP)"
+    case legacyHzModTCP = "Legacy HzMod (TCP)"
+    public var id: String { rawValue }
+}
+
+public struct HzLiveStats: Sendable {
+    public var fpsTop: Double = 0
+    public var fpsBot: Double = 0
+    public var kbps: Double = 0
+    public var dirtyPercent: Double = 0
+    public var packetLossPercent: Double = 0
+    public var isHimem: Bool = false
+    public var isInterlaced: Bool = false
+    public var activeCodecTag: String = "—"
+    public var gspFormatName: String = "—"
+    public var telemetry: HzTelemetry = HzTelemetry()
+    public var statusText: String = "Disconnected"
+}
+
+/// Thread-safe double-buffered framebuffer holder shared between network receiver and Metal renderer.
+/// Decodes incoming UDP tiles into staging buffers and commits atomically on END_OF_FRAME (zero tearing!),
+/// with optional 1-frame EMA jitter-smoothed frame pacing.
+public final class HzFramebufferStore: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock()
+    private var stagingTop = [UInt16](repeating: 0, count: HzConstants.topW * HzConstants.screenH)
+    private var stagingBot = [UInt16](repeating: 0, count: HzConstants.botW * HzConstants.screenH)
+    private var topPixels = [UInt16](repeating: 0, count: HzConstants.topW * HzConstants.screenH)
+    private var botPixels = [UInt16](repeating: 0, count: HzConstants.botW * HzConstants.screenH)
+    private var readyTop = [UInt16](repeating: 0, count: HzConstants.topW * HzConstants.screenH)
+    private var readyBot = [UInt16](repeating: 0, count: HzConstants.botW * HzConstants.screenH)
+    private var stagingTopQual = [UInt8](repeating: 2, count: HzConstants.topTiles)
+    private var stagingBotQual = [UInt8](repeating: 0, count: HzConstants.botTiles)
+    private var readyTopQual = [UInt8](repeating: 2, count: HzConstants.topTiles)
+    private var readyBotQual = [UInt8](repeating: 0, count: HzConstants.botTiles)
+    private var topQual = [UInt8](repeating: 2, count: HzConstants.topTiles)
+    private var botQual = [UInt8](repeating: 0, count: HzConstants.botTiles)
+    private var tileScratch = [UInt16](repeating: 0, count: 256)
+    private var subScratch = [UInt16](repeating: 0, count: 128)
+    private var lastTopFrameId: UInt16? = nil
+    private var lastBotFrameId: UInt16? = nil
+    private var stagingTopLossy = false
+    private var stagingBotLossy = false
+    private var readyTopLossy = false
+    private var readyBotLossy = false
+    private var topLossy = false
+    private var botLossy = false
+    private var smoothPacing = false
+    private var hasReadyTop = false
+    private var hasReadyBot = false
+    private var lastEofTopNs: UInt64 = 0
+    private var lastEofBotNs: UInt64 = 0
+    private var lastPresentTopNs: UInt64 = 0
+    private var lastPresentBotNs: UInt64 = 0
+    private var nextDueTopNs: UInt64 = 0
+    private var nextDueBotNs: UInt64 = 0
+    private var emaTopNs: Double = 33_333_333
+    private var emaBotNs: Double = 66_666_666
+    public private(set) var topGeneration: UInt64 = 0
+    public private(set) var botGeneration: UInt64 = 0
+
+    public init() {}
+
+    public func setSmoothPacing(_ enabled: Bool) {
+        lock.withLock {
+            smoothPacing = enabled
+            if !enabled {
+                if hasReadyTop {
+                    topPixels = readyTop
+                    topQual = readyTopQual
+                    topLossy = readyTopLossy
+                    topGeneration &+= 1
+                    hasReadyTop = false
+                }
+                if hasReadyBot {
+                    botPixels = readyBot
+                    botQual = readyBotQual
+                    botLossy = readyBotLossy
+                    botGeneration &+= 1
+                    hasReadyBot = false
+                }
+            }
+        }
+    }
+
+    private func stageOrPresentFrame(isBottom: Bool, nowNs: UInt64) {
+        if isBottom {
+            if !smoothPacing {
+                botPixels = stagingBot
+                botQual = stagingBotQual
+                botLossy = stagingBotLossy
+                botGeneration &+= 1
+                lastPresentBotNs = nowNs
+                return
+            }
+            if hasReadyBot {
+                botPixels = readyBot
+                botQual = readyBotQual
+                botLossy = readyBotLossy
+                botGeneration &+= 1
+                lastPresentBotNs = nowNs
+            }
+            readyBot = stagingBot
+            readyBotQual = stagingBotQual
+            readyBotLossy = stagingBotLossy
+            hasReadyBot = true
+            if lastEofBotNs > 0 && nowNs > lastEofBotNs {
+                let dt = min(150_000_000.0, max(10_000_000.0, Double(nowNs - lastEofBotNs)))
+                emaBotNs = emaBotNs * 0.8 + dt * 0.2
+            }
+            lastEofBotNs = nowNs
+            let pacedStep = UInt64(emaBotNs * 0.92)
+            nextDueBotNs = max(nowNs, lastPresentBotNs &+ pacedStep)
+        } else {
+            if !smoothPacing {
+                topPixels = stagingTop
+                topQual = stagingTopQual
+                topLossy = stagingTopLossy
+                topGeneration &+= 1
+                lastPresentTopNs = nowNs
+                return
+            }
+            if hasReadyTop {
+                topPixels = readyTop
+                topQual = readyTopQual
+                topLossy = readyTopLossy
+                topGeneration &+= 1
+                lastPresentTopNs = nowNs
+            }
+            readyTop = stagingTop
+            readyTopQual = stagingTopQual
+            readyTopLossy = stagingTopLossy
+            hasReadyTop = true
+            if lastEofTopNs > 0 && nowNs > lastEofTopNs {
+                let dt = min(120_000_000.0, max(10_000_000.0, Double(nowNs - lastEofTopNs)))
+                emaTopNs = emaTopNs * 0.8 + dt * 0.2
+            }
+            lastEofTopNs = nowNs
+            let pacedStep = UInt64(emaTopNs * 0.92)
+            nextDueTopNs = max(nowNs, lastPresentTopNs &+ pacedStep)
+        }
+    }
+
+    public func advancePacedFrame(isBottom: Bool) {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        lock.withLock {
+            guard smoothPacing else { return }
+            if isBottom {
+                if hasReadyBot && nowNs >= nextDueBotNs {
+                    botPixels = readyBot
+                    botQual = readyBotQual
+                    botLossy = readyBotLossy
+                    botGeneration &+= 1
+                    hasReadyBot = false
+                    lastPresentBotNs = nowNs
+                }
+            } else {
+                if hasReadyTop && nowNs >= nextDueTopNs {
+                    topPixels = readyTop
+                    topQual = readyTopQual
+                    topLossy = readyTopLossy
+                    topGeneration &+= 1
+                    hasReadyTop = false
+                    lastPresentTopNs = nowNs
+                }
+            }
+        }
+    }
+
+    public func applyHz26Packet(_ data: Data) -> HzParsedPacket? {
+        guard data.count >= 16 else { return nil }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        return lock.withLock {
+            // Inspect magic + incoming frameId + screen BEFORE mutating staging buffers so if a prior
+            // END_OF_FRAME datagram was lost on Wi-Fi, we commit the completed staging frame cleanly
+            // before overwriting staging with the next frame (zero half-and-half tearing!).
+            let magic = UInt16(data[0]) | (UInt16(data[1]) << 8)
+            guard magic == HzConstants.udpMagic else { return nil }
+            let incomingFrameId = UInt16(data[2]) | (UInt16(data[3]) << 8)
+            let isBotPre = (data[4] & 0x80) != 0
+
+            if isBotPre {
+                if let prev = lastBotFrameId, prev != incomingFrameId {
+                    stageOrPresentFrame(isBottom: true, nowNs: nowNs)
+                }
+            } else {
+                if let prev = lastTopFrameId, prev != incomingFrameId {
+                    stageOrPresentFrame(isBottom: false, nowNs: nowNs)
+                }
+            }
+
+            guard let res = Hz26Codec.applyUdpPacket(
+                data,
+                topBuf: &stagingTop,
+                botBuf: &stagingBot,
+                topQual: &stagingTopQual,
+                botQual: &stagingBotQual,
+                tile256: &tileScratch,
+                scratchSub: &subScratch
+            ) else {
+                return nil
+            }
+            let pktLossy = (res.flags & HzConstants.flagCodecLossy) != 0
+            let isEof = (res.flags & HzConstants.flagEndOfFrame) != 0
+            if res.isBottom {
+                lastBotFrameId = res.frameId
+                stagingBotLossy = pktLossy
+                if isEof {
+                    stageOrPresentFrame(isBottom: true, nowNs: nowNs)
+                }
+            } else {
+                lastTopFrameId = res.frameId
+                stagingTopLossy = pktLossy
+                if isEof {
+                    stageOrPresentFrame(isBottom: false, nowNs: nowNs)
+                }
+            }
+            return res
+        }
+    }
+
+    public func writeLegacyStrip(isBottom: Bool, offsetX: Int, rgb565: [UInt16], stripCols: Int) {
+        lock.withLock {
+            let maxW = isBottom ? HzConstants.botW : HzConstants.topW
+            let cols = min(stripCols, maxW - offsetX)
+            guard cols > 0, offsetX >= 0 else { return }
+            let count = cols * HzConstants.screenH
+            let dstStart = offsetX * HzConstants.screenH
+            if isBottom {
+                for i in 0..<min(count, rgb565.count) { botPixels[dstStart + i] = rgb565[i] }
+                botGeneration &+= 1
+            } else {
+                for i in 0..<min(count, rgb565.count) { topPixels[dstStart + i] = rgb565[i] }
+                topGeneration &+= 1
+            }
+        }
+    }
+
+    public func withTopPixels<T>(_ body: (UnsafeBufferPointer<UInt16>, UInt64, Bool) -> T) -> T {
+        lock.withLock {
+            topPixels.withUnsafeBufferPointer { body($0, topGeneration, topLossy) }
+        }
+    }
+
+    public func withBotPixels<T>(_ body: (UnsafeBufferPointer<UInt16>, UInt64, Bool) -> T) -> T {
+        lock.withLock {
+            botPixels.withUnsafeBufferPointer { body($0, botGeneration, botLossy) }
+        }
+    }
+
+    public func withTopFrame<T>(_ body: (UnsafeBufferPointer<UInt16>, UnsafeBufferPointer<UInt8>, UInt64, Bool) -> T) -> T {
+        lock.withLock {
+            topPixels.withUnsafeBufferPointer { px in
+                topQual.withUnsafeBufferPointer { qual in
+                    body(px, qual, topGeneration, topLossy)
+                }
+            }
+        }
+    }
+
+    public func withBotFrame<T>(_ body: (UnsafeBufferPointer<UInt16>, UnsafeBufferPointer<UInt8>, UInt64, Bool) -> T) -> T {
+        lock.withLock {
+            botPixels.withUnsafeBufferPointer { px in
+                botQual.withUnsafeBufferPointer { qual in
+                    body(px, qual, botGeneration, botLossy)
+                }
+            }
+        }
+    }
+
+    /// Export upright landscape CGImage for either Top (400x240) or Bottom (320x240) screen
+    public func snapshotCGImage(isBottom: Bool = false) -> CGImage? {
+        let w = isBottom ? HzConstants.botW : HzConstants.topW
+        let h = HzConstants.screenH
+        let rgbaData: Data = lock.withLock {
+            var rgba = [UInt8](repeating: 255, count: w * h * 4)
+            let src = isBottom ? botPixels : topPixels
+            for x in 0..<w {
+                for y in 0..<h {
+                    let px = src[x * h + y]
+                    let r = UInt8(((px >> 11) & 0x1F) * 255 / 31)
+                    let g = UInt8(((px >> 5) & 0x3F) * 255 / 63)
+                    let b = UInt8((px & 0x1F) * 255 / 31)
+                    let ly = (h - 1) - y
+                    let off = (ly * w + x) * 4
+                    rgba[off] = r; rgba[off + 1] = g; rgba[off + 2] = b; rgba[off + 3] = 255
+                }
+            }
+            return Data(rgba)
+        }
+        let provider = CGDataProvider(data: rgbaData as CFData)!
+        return CGImage(
+            width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        )
+    }
+
+    public func snapshotTopCGImage() -> CGImage? {
+        snapshotCGImage(isBottom: false)
+    }
+}
+
+@MainActor
+public final class HzStreamController: ObservableObject {
+    @Published public var hostIP: String = "10.0.0.169"
+    @Published public var protocolMode: HzProtocolMode = .hz2026UDP
+    @Published public var qualityMode: HzQualityMode = .autoAdaptive
+    @Published public var bottomMode: HzBottomMode = .smart
+    @Published public var packetSize: HzPacketSize = .auto
+    @Published public var refinementEnabled: Bool = true
+    @Published public var slicedBottomEnabled: Bool = true
+    @Published public var smoothPacingEnabled: Bool = false
+    @Published public var temporalCleanEnabled: Bool = true
+    @Published public var frameGenEnabled: Bool = true
+    @Published public var textDebandEnabled: Bool = true
+    @Published public var bottomOnlyFocus: Bool = false
+    @Published public var isConnected: Bool = false
+    @Published public var isBenchmarking: Bool = false
+    @Published public var benchmarkStatus: String = ""
+    @Published public var stats = HzLiveStats()
+
+    public var includeBottomScreen: Bool { bottomOnlyFocus || bottomMode.isEnabled }
+
+    public let framebuffer = HzFramebufferStore()
+
+    private let netQueue = DispatchQueue(label: "hzmod2026.net", qos: .userInteractive)
+    private var udpFd: Int32 = -1
+    private var boundLocalPort: UInt16 = HzConstants.defaultUdpPort
+    private var udpSource: DispatchSourceRead?
+    private var nwProbe: NWConnection?
+    private var nwBrowser: NWBrowser?
+    private var tcpTask: Task<Void, Never>?
+    private var statsTimer: Timer?
+    private var keepaliveTimer: Timer?
+    private var sessionLogTick: Int = 0
+
+    // Counters protected on netQueue
+    private var bytesWindow: Int = 0
+    private var topFramesWindow: Int = 0
+    private var botFramesWindow: Int = 0
+    private var lastSeq: UInt16?
+    private var seqReceived: Int = 0
+    private var seqMissed: Int = 0
+    private var latestDirtyPct: Double = 0
+    private var latestTelem = HzTelemetry()
+    private var latestHimem = false
+    private var latestInterlaced = false
+    private var latestCodecTag = "QOI"
+    private var latestGspFmt: UInt8 = 0
+    private var latestBottomOnly = false
+    private var targetAddr = sockaddr_in()
+    private var udpRecvBuf = [UInt8](repeating: 0, count: 9216)
+
+    public init() {}
+
+    public func connect() {
+        disconnect()
+        let ip = hostIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ip.isEmpty else { return }
+
+        stats.statusText = "Connecting to \(ip)..."
+        isConnected = true
+
+        switch protocolMode {
+        case .hz2026UDP:
+            startHz2026UDP(host: ip)
+        case .legacyHzModTCP:
+            startLegacyTCP(host: ip)
+        }
+
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.publishStats() }
+        }
+    }
+
+    public func disconnect() {
+        statsTimer?.invalidate()
+        statsTimer = nil
+        keepaliveTimer?.invalidate()
+        keepaliveTimer = nil
+
+        if udpFd >= 0 {
+            let stopPkt = Hz26Codec.makeControlPacket(cmd: .stop)
+            sendUdpControl(stopPkt)
+        }
+
+        udpSource?.cancel()
+        udpSource = nil
+        nwProbe?.cancel()
+        nwProbe = nil
+        nwBrowser?.cancel()
+        nwBrowser = nil
+        if udpFd >= 0 {
+            close(udpFd)
+            udpFd = -1
+        }
+        tcpTask?.cancel()
+        tcpTask = nil
+
+        isConnected = false
+        stats.statusText = "Disconnected"
+        stats.fpsTop = 0
+        stats.fpsBot = 0
+        stats.kbps = 0
+    }
+
+    public func requestKeyframe() {
+        guard isConnected, protocolMode == .hz2026UDP else { return }
+        sendUdpControl(Hz26Codec.makeControlPacket(cmd: .keyframe))
+    }
+
+    public func runAutoTune(quick: Bool = false, allowCore0: Bool = false) {
+        guard !isBenchmarking else { return }
+        let ip = hostIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ip.isEmpty else { return }
+        let wasConnected = isConnected
+        if wasConnected { disconnect() }
+
+        isBenchmarking = true
+        benchmarkStatus = "Auto-Tune starting..."
+        stats.statusText = "Auto-Tuning \(ip)..."
+
+        let fixedChunk: UInt8? = (packetSize.wireChunkKB == 0) ? 0 : nil
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let report = HzBenchmarkRunner.runAutoTune(
+                hostIP: ip,
+                port: HzConstants.defaultUdpPort,
+                secondsPerConfig: quick ? 3.5 : 5.0,
+                quick: quick,
+                allowCore0: allowCore0,
+                fixedChunkKB: fixedChunk
+            ) { msg in
+                Task { @MainActor [weak self] in
+                    self?.benchmarkStatus = msg
+                    self?.stats.statusText = msg
+                }
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isBenchmarking = false
+                if let w = report.winner {
+                    self.qualityMode = w.config.qualityMode
+                    if let pSize = HzPacketSize(rawValue: w.config.chunkKB) {
+                        self.packetSize = pSize
+                    } else if w.config.chunkKB == 0 {
+                        self.packetSize = .auto
+                    }
+                    self.refinementEnabled = (w.config.expFlags & HzConstants.expRefinement) != 0
+                    self.slicedBottomEnabled = (w.config.expFlags & HzConstants.expSlicedBot) != 0
+                    self.benchmarkStatus = String(
+                        format: "Winner: %@ · %.1f FPS · p95=%.0fms · loss=%.1f%%",
+                        w.config.label, w.topFPS, w.p95Ms, w.lossPct
+                    )
+                } else {
+                    self.benchmarkStatus = report.error ?? "Auto-Tune failed"
+                }
+                if wasConnected || report.winner != nil {
+                    self.connect()
+                }
+            }
+        }
+    }
+
+    private func currentControlMaskAndDiv() -> (mask: UInt8, div: UInt8) {
+        if bottomOnlyFocus {
+            return (0x02, 1)
+        }
+        return (bottomMode.isEnabled ? 0x03 : 0x01, bottomMode.bottomDiv)
+    }
+
+    private func currentExpFlags() -> UInt8 {
+        var f: UInt8 = 0
+        if refinementEnabled   { f |= HzConstants.expRefinement }
+        if slicedBottomEnabled { f |= HzConstants.expSlicedBot }
+        return f
+    }
+
+    public func pushSettingsUpdate() {
+        framebuffer.setSmoothPacing(smoothPacingEnabled)
+        guard isConnected, protocolMode == .hz2026UDP else { return }
+        let (mask, div) = currentControlMaskAndDiv()
+        let botOnly = bottomOnlyFocus
+        netQueue.async { [weak self] in self?.latestBottomOnly = botOnly }
+        let pkt = Hz26Codec.makeControlPacket(
+            cmd: .startUDP,
+            udpPort: boundLocalPort,
+            screenMask: mask,
+            qualityMode: qualityMode,
+            bottomDiv: div,
+            udpChunkKB: packetSize.wireChunkKB,
+            expFlags: currentExpFlags(),
+            refineBudget: 24
+        )
+        // Send 2x UDP burst so setting changes never get lost on 2.4 GHz Wi-Fi
+        sendUdpControl(pkt)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            self?.sendUdpControl(pkt)
+        }
+    }
+
+    private func startHz2026UDP(host: String) {
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else {
+            stats.statusText = "UDP socket error"
+            isConnected = false
+            return
+        }
+
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var rcvBuf: Int32 = 4 * 1024 * 1024
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+        framebuffer.setSmoothPacing(smoothPacingEnabled)
+
+        var localAddr = sockaddr_in()
+        localAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        localAddr.sin_family = sa_family_t(AF_INET)
+        localAddr.sin_port = HzConstants.defaultUdpPort.bigEndian
+        localAddr.sin_addr = in_addr(s_addr: INADDR_ANY)
+
+        let bound = withUnsafePointer(to: &localAddr) { ptr -> Int32 in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if bound != 0 {
+            // Fallback to ephemeral local port if 6465 is already bound
+            localAddr.sin_port = 0
+            _ = withUnsafePointer(to: &localAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+
+        // Determine actual bound local UDP port to advertise to 3DS
+        var actualAddr = sockaddr_in()
+        var alen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &actualAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &alen)
+            }
+        }
+        let localPort = UInt16(bigEndian: actualAddr.sin_port)
+        self.boundLocalPort = localPort
+
+        var remote = sockaddr_in()
+        remote.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        remote.sin_family = sa_family_t(AF_INET)
+        remote.sin_port = HzConstants.defaultUdpPort.bigEndian
+        inet_pton(AF_INET, host, &remote.sin_addr)
+        self.targetAddr = remote
+        self.udpFd = fd
+
+        let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: netQueue)
+        src.setEventHandler { [weak self] in
+            guard let self else { return }
+            let cap = self.udpRecvBuf.count
+            while true {
+                let n = Darwin.recv(fd, &self.udpRecvBuf, cap, MSG_DONTWAIT)
+                if n <= 0 { break }
+                let data = Data(bytes: self.udpRecvBuf, count: n)
+                self.bytesWindow += n
+                if let parsed = self.framebuffer.applyHz26Packet(data) {
+                    if let prev = self.lastSeq {
+                        let gap = Int(parsed.seqGlobal &- prev) - 1
+                        if gap > 0 && gap < 500 { self.seqMissed += gap }
+                    }
+                    self.lastSeq = parsed.seqGlobal
+                    self.seqReceived += 1
+
+                    if let codec = parsed.lastCodec, (!parsed.isBottom || self.latestBottomOnly) {
+                        self.latestCodecTag = codec.shortTag
+                    }
+
+                    if (parsed.flags & HzConstants.flagEndOfFrame) != 0 {
+                        let isInterlaced = (parsed.flags & HzConstants.flagInterlaced) != 0
+                        if parsed.isBottom {
+                            self.botFramesWindow += 1
+                            if self.latestBottomOnly {
+                                self.latestDirtyPct = min(100.0, Double(parsed.dirtyTotal) * 100.0 / Double(HzConstants.botTiles))
+                                if let t = parsed.telemetry { self.latestTelem = t }
+                                self.latestInterlaced = isInterlaced
+                            }
+                        } else {
+                            self.topFramesWindow += 1
+                            let denom = isInterlaced ? 188.0 : Double(HzConstants.topTiles)
+                            self.latestDirtyPct = min(100.0, Double(parsed.dirtyTotal) * 100.0 / denom)
+                            if let t = parsed.telemetry { self.latestTelem = t }
+                            self.latestInterlaced = isInterlaced
+                        }
+                        self.latestHimem = (parsed.flags & HzConstants.flagHimemMode) != 0
+                        self.latestGspFmt = parsed.gspFormat
+                    }
+                }
+            }
+        }
+        src.resume()
+        self.udpSource = src
+
+        let (mask, div) = currentControlMaskAndDiv()
+        let botOnly = bottomOnlyFocus
+        netQueue.async { [weak self] in self?.latestBottomOnly = botOnly }
+        let startPkt = Hz26Codec.makeControlPacket(
+            cmd: .startUDP,
+            udpPort: localPort,
+            screenMask: mask,
+            qualityMode: qualityMode,
+            bottomDiv: div,
+            udpChunkKB: packetSize.wireChunkKB,
+            expFlags: currentExpFlags(),
+            refineBudget: 24
+        )
+
+        // Trigger macOS's native Local Network permission dialog cleanly via Bonjour NWBrowser
+        if nwBrowser == nil {
+            let browser = NWBrowser(for: .bonjour(type: "_hzmod._udp", domain: nil), using: .udp)
+            browser.start(queue: netQueue)
+            self.nwBrowser = browser
+        }
+
+        let rc = sendUdpControl(startPkt)
+        if rc < 0 && errno == EHOSTUNREACH {
+            // Trigger native macOS Local Network permission dialog via Network.framework
+            let probe = NWConnection(
+                host: NWEndpoint.Host(host),
+                port: NWEndpoint.Port(rawValue: HzConstants.defaultUdpPort)!,
+                using: .udp
+            )
+            probe.start(queue: netQueue)
+            probe.send(content: startPkt, completion: .idempotent)
+            self.nwProbe = probe
+            stats.statusText = "Local Network blocked — Allow prompt (or enable HorizonMac/Terminal in Privacy & Security → Local Network)"
+        } else {
+            stats.statusText = "Handshaking UDP :\(localPort) → \(host):\(HzConstants.defaultUdpPort)..."
+        }
+
+        // Retry handshake every 1s until frames arrive (survives macOS Local Network prompt & Wi-Fi drops)
+        keepaliveTimer?.invalidate()
+        keepaliveTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isConnected, self.protocolMode == .hz2026UDP else { return }
+                if self.stats.fpsTop == 0 && self.stats.fpsBot == 0 {
+                    let (maskNow, divNow) = self.currentControlMaskAndDiv()
+                    let pkt = Hz26Codec.makeControlPacket(
+                        cmd: .startUDP,
+                        udpPort: localPort,
+                        screenMask: maskNow,
+                        qualityMode: self.qualityMode,
+                        bottomDiv: divNow,
+                        udpChunkKB: self.packetSize.wireChunkKB,
+                        expFlags: self.currentExpFlags(),
+                        refineBudget: 24
+                    )
+                    let sent = self.sendUdpControl(pkt)
+                    if sent < 0 && errno == EHOSTUNREACH {
+                        self.stats.statusText = "Blocked by macOS Local Network — allow HorizonMac in System Settings → Privacy & Security → Local Network"
+                    } else {
+                        // Also try TCP 6464 control fallback asynchronously
+                        self.sendTcpControlOnce(host: host, pkt: pkt)
+                    }
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    private func sendUdpControl(_ pkt: Data) -> Int {
+        let fd = udpFd
+        guard fd >= 0 else { return -1 }
+        var addr = targetAddr
+        return pkt.withUnsafeBytes { raw in
+            withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.sendto(fd, raw.baseAddress, pkt.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+    }
+
+    private func sendTcpControlOnce(host: String, pkt: Data) {
+        netQueue.async {
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { return }
+            defer { Darwin.close(fd) }
+            var tv = timeval(tv_sec: 0, tv_usec: 400_000)
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = HzConstants.defaultCtrlPort.bigEndian
+            inet_pton(AF_INET, host, &addr.sin_addr)
+            let rc = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if rc == 0 {
+                pkt.withUnsafeBytes { raw in
+                    _ = Darwin.send(fd, raw.baseAddress, pkt.count, 0)
+                }
+            }
+        }
+    }
+
+    // Legacy HzMod / ChirunoMod TCP compatibility (port 6464) for side-by-side benchmarking
+    private func startLegacyTCP(host: String) {
+        stats.statusText = "Legacy HzMod TCP → \(host):6464"
+        tcpTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { return }
+            defer { Darwin.close(fd) }
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = HzConstants.defaultCtrlPort.bigEndian
+            inet_pton(AF_INET, host, &addr.sin_addr)
+
+            let rc = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard rc == 0 else {
+                await MainActor.run { self.stats.statusText = "Legacy TCP connect failed" }
+                return
+            }
+
+            // Send Legacy HzMod quality (75) and init (top screen = 1)
+            let qPkt: [UInt8] = [0x7E, 0x05, 0, 0, 0x03, 0, 0, 0, 75]
+            let initPkt: [UInt8] = [0x7E, 0x05, 0, 0, 0x00, 0, 0, 0, 0x01]
+            _ = Darwin.send(fd, qPkt, qPkt.count, 0)
+            _ = Darwin.send(fd, initPkt, initPkt.count, 0)
+
+            func readExact(_ count: Int) -> [UInt8]? {
+                var out = [UInt8](repeating: 0, count: count)
+                var got = 0
+                while got < count {
+                    let n = out.withUnsafeMutableBytes { ptr in
+                        Darwin.recv(fd, ptr.baseAddress!.advanced(by: got), count - got, 0)
+                    }
+                    if n <= 0 { return nil }
+                    got += n
+                }
+                return out
+            }
+
+            while !Task.isCancelled {
+                guard let hdr = readExact(4) else { break }
+                let pType = hdr[0]
+                let pLen = Int(hdr[1]) | (Int(hdr[2]) << 8) | (Int(hdr[3]) << 16)
+                guard pLen >= 0 && pLen < 2_000_000, let body = readExact(pLen) else { break }
+                self.netQueue.async { self.bytesWindow += pLen + 4 }
+
+                if pType == 0x04 && body.count > 8 {
+                    let off = Int(body[0]) | (Int(body[1]) << 8)
+                    let isBot = off >= 400
+                    let xOff = off % 400
+                    let jpegData = Data(body[8...])
+                    if let src = CGImageSourceCreateWithData(jpegData as CFData, nil),
+                       let img = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+                        let w = img.width, h = img.height
+                        var rgba = [UInt8](repeating: 0, count: w * h * 4)
+                        if let ctx = CGContext(
+                            data: &rgba, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                            space: CGColorSpaceCreateDeviceRGB(),
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                        ) {
+                            ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+                            // Convert legacy JPEG (RB-swapped) into column-major RGB565 strip
+                            var strip = [UInt16](repeating: 0, count: h * HzConstants.screenH)
+                            for c in 0..<h {
+                                for y in 0..<min(w, HzConstants.screenH) {
+                                    let p = (c * w + y) * 4
+                                    // Legacy HzMod swaps R and B channels
+                                    let r = UInt16(rgba[p + 2] & 0xF8)
+                                    let g = UInt16(rgba[p + 1] & 0xFC)
+                                    let b = UInt16(rgba[p + 0] >> 3)
+                                    strip[c * HzConstants.screenH + y] = (r << 8) | (g << 3) | b
+                                }
+                            }
+                            self.framebuffer.writeLegacyStrip(isBottom: isBot, offsetX: xOff, rgb565: strip, stripCols: h)
+                            if xOff + h >= (isBot ? HzConstants.botW : HzConstants.topW) {
+                                self.netQueue.async {
+                                    if isBot { self.botFramesWindow += 1 } else { self.topFramesWindow += 1 }
+                                }
+                            }
+                        }
+                    }
+                } else if pType == 0x01 {
+                    break
+                }
+            }
+        }
+    }
+
+    private func publishStats() {
+        netQueue.async { [weak self] in
+            guard let self else { return }
+            let fpsT = Double(self.topFramesWindow) * 2.0
+            let fpsB = Double(self.botFramesWindow) * 2.0
+            let kbps = Double(self.bytesWindow) * 2.0 / 1024.0
+            let totalSeq = self.seqReceived + self.seqMissed
+            let lossPct = totalSeq > 0 ? (Double(self.seqMissed) * 100.0 / Double(totalSeq)) : 0.0
+            let dirtyPct = self.latestDirtyPct
+            let telem = self.latestTelem
+            let himem = self.latestHimem
+            let interlaced = self.latestInterlaced
+            let codecTag = self.latestCodecTag
+            let fmtNames = ["RGBA8", "BGR8", "RGB565", "RGB5A1", "RGBA4"]
+            let fmtStr = Int(self.latestGspFmt) < fmtNames.count ? fmtNames[Int(self.latestGspFmt)] : "Fmt \(self.latestGspFmt)"
+
+            self.topFramesWindow = 0
+            self.botFramesWindow = 0
+            self.bytesWindow = 0
+            if totalSeq > 400 {
+                self.seqReceived = 0
+                self.seqMissed = 0
+            }
+
+            Task { @MainActor in
+                self.stats.fpsTop = fpsT
+                self.stats.fpsBot = fpsB
+                self.stats.kbps = kbps
+                self.stats.dirtyPercent = dirtyPct
+                self.stats.packetLossPercent = lossPct
+                self.stats.telemetry = telem
+                self.stats.isHimem = himem
+                self.stats.isInterlaced = interlaced
+                self.stats.activeCodecTag = codecTag
+                self.stats.gspFormatName = fmtStr
+                if (fpsT > 0 || fpsB > 0) && !self.isBenchmarking {
+                    let modeBadge = interlaced ? "\(codecTag) 2F" : codecTag
+                    self.stats.statusText = "Streaming (\(fmtStr) · \(modeBadge))"
+                    let line = String(
+                        format: "ts=%.0f ip=%@ mode=%d pkt=%@ top=%.1f bot=%.1f kbps=%.1f dirty=%.0f%% loss=%.2f%% dma=%.2f scan=%.2f enc=%.2f net=%.2f pkts=%d drops=%d ref=%d c0=%d codec=%@\n",
+                        Date().timeIntervalSince1970, self.hostIP, self.qualityMode.rawValue, self.packetSize.label,
+                        fpsT, fpsB, kbps, dirtyPct, lossPct,
+                        Double(telem.dmaUs) / 1000.0, Double(telem.scanUs) / 1000.0,
+                        Double(telem.encodeUs) / 1000.0, Double(telem.netUs) / 1000.0,
+                        Int(telem.pktsSent), Int(telem.eagainDrops), Int(telem.refineTiles),
+                        telem.core0Active ? 1 : 0, codecTag
+                    )
+                    if let d = line.data(using: .utf8) {
+                        let p = "\(HzBenchmarkRunner.defaultBenchDir)/live_stats.txt"
+                        try? FileManager.default.createDirectory(atPath: HzBenchmarkRunner.defaultBenchDir, withIntermediateDirectories: true)
+                        try? d.write(to: URL(fileURLWithPath: p), options: .atomic)
+                    }
+                    self.sessionLogTick += 1
+                    if (self.sessionLogTick % 2) == 0 {
+                        let csvPath = "\(HzBenchmarkRunner.defaultBenchDir)/session_log.csv"
+                        let fm = FileManager.default
+                        let row = String(
+                            format: "%.0f,%d,%@,%.1f,%.1f,%.1f,%.0f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%@\n",
+                            Date().timeIntervalSince1970, self.qualityMode.rawValue,
+                            self.packetSize.label.replacingOccurrences(of: ",", with: ""),
+                            fpsT, fpsB, kbps, dirtyPct, lossPct,
+                            Double(telem.dmaUs) / 1000.0, Double(telem.scanUs) / 1000.0,
+                            Double(telem.encodeUs) / 1000.0, Double(telem.netUs) / 1000.0,
+                            Int(telem.pktsSent), Int(telem.eagainDrops), Int(telem.refineTiles), codecTag
+                        )
+                        if let attrs = try? fm.attributesOfItem(atPath: csvPath),
+                           let sz = (attrs[.size] as? NSNumber)?.intValue, sz > 512 * 1024 {
+                            try? fm.removeItem(atPath: csvPath)
+                        }
+                        if !fm.fileExists(atPath: csvPath) {
+                            let hdr = "ts,mode,pkt,top_fps,bot_fps,kbps,dirty_pct,loss_pct,dma_ms,scan_ms,enc_ms,net_ms,pkts,drops,ref,codec\n"
+                            try? hdr.data(using: .utf8)?.write(to: URL(fileURLWithPath: csvPath), options: .atomic)
+                        }
+                        if let fh = FileHandle(forWritingAtPath: csvPath), let rowData = row.data(using: .utf8) {
+                            _ = try? fh.seekToEnd()
+                            try? fh.write(contentsOf: rowData)
+                            try? fh.close()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
