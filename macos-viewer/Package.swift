@@ -25,7 +25,7 @@ let package = Package(
         ),
         .testTarget(
             name: "HorizonMacTests",
-            dependencies: ["HzCore"],
+            dependencies: ["HzCore", "HorizonMac"],
             path: "Tests/HorizonMacTests"
         ),
     ]

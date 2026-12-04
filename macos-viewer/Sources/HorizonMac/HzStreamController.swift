@@ -44,8 +44,8 @@ public final class HzFramebufferStore: @unchecked Sendable {
     private var botQual = [UInt8](repeating: 0, count: HzConstants.botTiles)
     private var tileScratch = [UInt16](repeating: 0, count: 256)
     private var subScratch = [UInt16](repeating: 0, count: 128)
-    private var lastTopFrameId: UInt16? = nil
-    private var lastBotFrameId: UInt16? = nil
+    private var pendingTopFrameId: UInt16? = nil
+    private var pendingBotFrameId: UInt16? = nil
     private var stagingTopLossy = false
     private var stagingBotLossy = false
     private var readyTopLossy = false
@@ -187,12 +187,14 @@ public final class HzFramebufferStore: @unchecked Sendable {
             let isBotPre = (data[4] & 0x80) != 0
 
             if isBotPre {
-                if let prev = lastBotFrameId, prev != incomingFrameId {
+                if let prev = pendingBotFrameId, prev != incomingFrameId {
                     stageOrPresentFrame(isBottom: true, nowNs: nowNs)
+                    pendingBotFrameId = nil
                 }
             } else {
-                if let prev = lastTopFrameId, prev != incomingFrameId {
+                if let prev = pendingTopFrameId, prev != incomingFrameId {
                     stageOrPresentFrame(isBottom: false, nowNs: nowNs)
+                    pendingTopFrameId = nil
                 }
             }
 
@@ -210,13 +212,13 @@ public final class HzFramebufferStore: @unchecked Sendable {
             let pktLossy = (res.flags & HzConstants.flagCodecLossy) != 0
             let isEof = (res.flags & HzConstants.flagEndOfFrame) != 0
             if res.isBottom {
-                lastBotFrameId = res.frameId
+                pendingBotFrameId = isEof ? nil : res.frameId
                 stagingBotLossy = pktLossy
                 if isEof {
                     stageOrPresentFrame(isBottom: true, nowNs: nowNs)
                 }
             } else {
-                lastTopFrameId = res.frameId
+                pendingTopFrameId = isEof ? nil : res.frameId
                 stagingTopLossy = pktLossy
                 if isEof {
                     stageOrPresentFrame(isBottom: false, nowNs: nowNs)
