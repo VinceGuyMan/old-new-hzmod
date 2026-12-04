@@ -778,7 +778,9 @@ static int capture_and_stream_screen(
                 hz26_hash_strip_tiles(strip_ptr, gsp_fmt, stride, strip_hashes);
             }
 
-            int force_strip = force_all || ((int32_t)s == rolling_strip);
+            int refresh_strip = (int32_t)s == rolling_strip;
+            int refresh_top_strip = !is_bot && refresh_strip && !force_all;
+            int force_strip = force_all || (is_bot && refresh_strip);
             uint32_t strip_dirty_cnt = 0;
             uint32_t strip_ref_cnt   = 0;
             uint32_t base_tile_idx   = s * HZ26_TILES_Y;
@@ -837,14 +839,14 @@ static int capture_and_stream_screen(
                 }
             }
 
-            if (strip_dirty_cnt == 0 && strip_ref_cnt == 0) {
+            if (strip_dirty_cnt == 0 && strip_ref_cnt == 0 && !refresh_top_strip) {
                 scan_ticks += (svcGetSystemTick() - t1);
                 continue;
             }
 
             // 4. Hybrid L1-cache-optimal RGB565 conversion (skip full-res conversion for Half-Block modes)
             int bulk_converted = 0;
-            if (encode_mode < 6 && (strip_dirty_cnt + strip_ref_cnt) >= 8) {
+            if (encode_mode < 6 && (refresh_top_strip || (strip_dirty_cnt + strip_ref_cnt) >= 8)) {
                 hz26_strip_to_rgb565(strip_ptr, s_strip_rgb565, gsp_fmt, stride, HZ26_TILE_DIM);
                 bulk_converted = 1;
             }
@@ -853,37 +855,33 @@ static int capture_and_stream_screen(
 
             // 5. Encode dirty & refinement tiles -> pack into burst ring
             for (uint32_t ty = 0; ty < HZ26_TILES_Y; ty++) {
-                if (!dirty_mask[ty] && !ref_mask[ty]) continue;
-                // Hard packet-count guard: never let background refinement push a frame beyond 3 UDP packets!
-                if (!dirty_mask[ty] && pkt_idx >= 3u) continue;
+                // Cap optional refinement. The rolling refresh must still resend the strip.
+                uint8_t refinement = (pkt_idx < 3u) ? ref_mask[ty] : 0;
+                if (!dirty_mask[ty] && !refresh_top_strip && !refinement) continue;
+
+                uint32_t tidx = base_tile_idx + ty;
+                int tile_mode = encode_mode;
+                if (dirty_mask[ty]) {
+                    dirty_total++;
+                } else if (refinement) {
+                    refine_total++;
+                    tile_mode = (refinement == 2u) ? 0 : 3;
+                } else {
+                    // Resend unchanged tiles at their current quality without resetting their age.
+                    uint8_t tier = s_tile_q[screen][tidx];
+                    if (tier < 2u) tile_mode = (tier == 0u) ? 0 : 3;
+                }
 
                 uint8_t codec = 0;
                 uint16_t elen;
-                if (dirty_mask[ty]) {
-                    dirty_total++;
-                    if (encode_mode >= 6) {
-                        uint8_t is_text = 0;
-                        int hfast = (encode_mode == 7) ? ((dp_top >= 24u || qmode == 3) ? 2 : 1) : 0;
-                        elen = hz26_encode_half_tile_ex(
-                            s_strip_rgb565 + ty * 8u, HZ26_SCREEN_H / 2u,
-                            s_tile_enc, hfast, &codec, (!is_bot) ? &is_text : NULL
-                        );
-                        s_tile_text[screen][base_tile_idx + ty] = is_text;
-                    } else {
-                        if (bulk_converted) {
-                            uint32_t y0 = ty * HZ26_TILE_DIM;
-                            for (uint32_t c = 0; c < HZ26_TILE_DIM; c++) {
-                                memcpy(s_tile_buf + c * HZ26_TILE_DIM,
-                                       s_strip_rgb565 + c * HZ26_SCREEN_H + y0,
-                                       HZ26_TILE_DIM * sizeof(uint16_t));
-                            }
-                        } else {
-                            hz26_convert_raw_tile_to_rgb565(strip_ptr, gsp_fmt, stride, ty, s_tile_buf);
-                        }
-                        elen = hz26_encode_tile(s_tile_buf, s_tile_enc, encode_mode, &codec);
-                    }
+                if (tile_mode >= 6) {
+                    int hfast = (tile_mode == 7) ? ((dp_top >= 24u || qmode == 3) ? 2 : 1) : 0;
+                    elen = hz26_encode_half_tile_ex(
+                        s_strip_rgb565 + ty * 8u, HZ26_SCREEN_H / 2u,
+                        s_tile_enc, hfast, &codec,
+                        (!is_bot && dirty_mask[ty]) ? &s_tile_text[screen][tidx] : NULL
+                    );
                 } else {
-                    refine_total++;
                     if (bulk_converted) {
                         uint32_t y0 = ty * HZ26_TILE_DIM;
                         for (uint32_t c = 0; c < HZ26_TILE_DIM; c++) {
@@ -894,10 +892,9 @@ static int capture_and_stream_screen(
                     } else {
                         hz26_convert_raw_tile_to_rgb565(strip_ptr, gsp_fmt, stride, ty, s_tile_buf);
                     }
-                    int rmode = (ref_mask[ty] == 2u) ? 0 : 3;
-                    elen = hz26_encode_tile(s_tile_buf, s_tile_enc, rmode, &codec);
+                    elen = hz26_encode_tile(s_tile_buf, s_tile_enc, tile_mode, &codec);
                 }
-                s_tile_q[screen][base_tile_idx + ty] = codec_to_q_tier(codec);
+                s_tile_q[screen][tidx] = codec_to_q_tier(codec);
 
                 size_t rec_sz = sizeof(Hz26TileHeader) + elen;
                 if (payload_len + rec_sz > max_body || tile_count == 255) {
