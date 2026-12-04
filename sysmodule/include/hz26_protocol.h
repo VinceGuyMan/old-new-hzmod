@@ -263,11 +263,12 @@ uint16_t hz26_encode_half_tile_ex(
 int hz26_detect_text_half_tile(const uint16_t *half_origin, uint32_t col_stride);
 
 // Single-pass L1-friendly 2x2 anti-aliased strip conversion (8 even cols x 120 rows = 1920 B) + 15-tile hash.
-// Eliminates double-reading raw CDMA strips between Scan and Encode in Half-Block modes!
+// Set hash_source_pixels when the dirty table is shared with the full-resolution path.
 void hz26_prep_half_strip(
     const uint8_t *strip_raw,
     uint32_t gsp_fmt,
     uint32_t stride_bytes,
+    int hash_source_pixels,
     uint16_t *out_half_strip,
     uint32_t out_hashes[HZ26_TILES_Y]
 );

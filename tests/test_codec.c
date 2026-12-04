@@ -247,7 +247,7 @@ static void test_qoi565_roundtrip_all_patterns(void) {
     // Single-pass L1 half-strip prep + strided encode must match tile-by-tile 2x2 conversion identically
     uint16_t half_strip[8 * (HZ26_SCREEN_H / 2)] __attribute__((aligned(4)));
     uint32_t half_hashes[HZ26_TILES_Y];
-    hz26_prep_half_strip(bgr8_strip, HZ26_GSP_BGR8, 240 * 3, half_strip, half_hashes);
+    hz26_prep_half_strip(bgr8_strip, HZ26_GSP_BGR8, 240 * 3, 0, half_strip, half_hashes);
     for (int c = 0; c < 8; c++) {
         for (int y = 0; y < 8; y++) {
             assert(half_strip[c * 120 + y] == half64[c * 8 + y]);
@@ -275,6 +275,9 @@ static void test_qoi565_roundtrip_all_patterns(void) {
     hz26_hash_strip_tiles(strip_a, HZ26_GSP_BGR8, 240 * 3, ha);
     hz26_hash_strip_tiles(strip_b, HZ26_GSP_BGR8, 240 * 3, hb);
     assert(memcmp(ha, hb, sizeof(ha)) == 0);
+    // A stationary bottom strip must keep its dirty hashes when Smart changes codec.
+    hz26_prep_half_strip(strip_a, HZ26_GSP_BGR8, 240 * 3, 1, half_strip, half_hashes);
+    assert(memcmp(ha, half_hashes, sizeof(ha)) == 0);
     // Now flip a visible RGB565 bit in tile 5
     strip_b[(5 * 16) * 3 + 2] ^= 0x20;
     hz26_hash_strip_tiles(strip_b, HZ26_GSP_BGR8, 240 * 3, hb);

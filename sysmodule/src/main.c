@@ -773,7 +773,7 @@ static int capture_and_stream_screen(
 
             // 3. Single-pass 2x2 L1 strip conversion + hash (Half-Block) or full-res linear hash
             if (encode_mode >= 6) {
-                hz26_prep_half_strip(strip_ptr, gsp_fmt, stride, s_strip_rgb565, strip_hashes);
+                hz26_prep_half_strip(strip_ptr, gsp_fmt, stride, is_bot, s_strip_rgb565, strip_hashes);
             } else {
                 hz26_hash_strip_tiles(strip_ptr, gsp_fmt, stride, strip_hashes);
             }

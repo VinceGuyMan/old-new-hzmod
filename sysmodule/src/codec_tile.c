@@ -318,6 +318,7 @@ HZ26_NOINLINE void hz26_prep_half_strip(
     const uint8_t *strip_raw,
     uint32_t gsp_fmt,
     uint32_t stride_bytes,
+    int hash_source_pixels,
     uint16_t *out_half_strip,
     uint32_t out_hashes[HZ26_TILES_Y]
 ) {
@@ -329,6 +330,13 @@ HZ26_NOINLINE void hz26_prep_half_strip(
         const uint8_t *src = strip_raw + (c * 2) * stride_bytes;
         uint16_t *dst = out_half_strip + c * half_h;
         convert_col_2x2_to_rgb565(src, fmt, dst, half_h);
+    }
+
+    // Bottom can switch between full and half encoding on successive frames.
+    // Compare source pixels in both modes to avoid reporting a codec switch as motion.
+    if (hash_source_pixels) {
+        hz26_hash_strip_tiles(strip_raw, gsp_fmt, stride_bytes, out_hashes);
+        return;
     }
 
     // Pass 2: Hash tile-by-tile outer so a,b stay purely in 2 registers (0 stack spills!)
