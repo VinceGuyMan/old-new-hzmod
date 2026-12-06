@@ -36,20 +36,26 @@ public struct HzAdaptiveDetail: Sendable {
               (0...100).contains(sample.dirtyPercent) else { return level }
 
         // Respond to persistent pressure near 30 FPS or to a clearly degraded window.
-        let underPressure = sample.fps < 29 || sample.p95GapMs > 45 || sample.maxGapMs > 105
+        let stalled = sample.maxGapMs > 105
+        let underPressure = sample.fps < 29 || sample.p95GapMs > 45 || stalled
         pressureWindows = underPressure ? pressureWindows + 1 : 0
         if sample.fps < 23 || sample.p95GapMs > 80 || pressureWindows >= 2 {
             return transition(to: .performance)
         }
 
-        // Require extra headroom before adding work and let moderate motion settle between tiers.
-        let hasHeadroom = sample.fps >= 32 && sample.p95GapMs <= 38 && sample.maxGapMs <= 75
+        // An isolated stall can pause recovery when the rest of the window is healthy.
+        if level != .quality {
+            let dirtyLimit = level == .performance ? 35.0 : 8.0
+            if sample.fps < 32 || sample.p95GapMs > 38 || sample.dirtyPercent > dirtyLimit {
+                headroomWindows = 0
+            } else if !stalled {
+                headroomWindows += 1
+            }
+        }
         switch level {
         case .performance:
-            headroomWindows = hasHeadroom && sample.dirtyPercent <= 35 ? headroomWindows + 1 : 0
             if headroomWindows >= 5 { return transition(to: .balanced) }
         case .balanced:
-            headroomWindows = hasHeadroom && sample.dirtyPercent <= 8 ? headroomWindows + 1 : 0
             if headroomWindows >= 6 { return transition(to: .quality) }
         case .quality:
             movingWindows = sample.dirtyPercent >= 24 ? movingWindows + 1 : 0
