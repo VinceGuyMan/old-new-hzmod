@@ -350,8 +350,7 @@ public final class HzStreamController: ObservableObject {
     private var udpFd: Int32 = -1
     private var boundLocalPort: UInt16 = HzConstants.defaultUdpPort
     private var udpSource: DispatchSourceRead?
-    private var nwProbe: NWConnection?
-    private var nwBrowser: NWBrowser?
+    private var tcpControl: NWConnection?
     private var tcpTask: Task<Void, Never>?
     private var statsTimer: Timer?
     private var keepaliveTimer: Timer?
@@ -411,10 +410,8 @@ public final class HzStreamController: ObservableObject {
 
         udpSource?.cancel()
         udpSource = nil
-        nwProbe?.cancel()
-        nwProbe = nil
-        nwBrowser?.cancel()
-        nwBrowser = nil
+        tcpControl?.cancel()
+        tcpControl = nil
         if udpFd >= 0 {
             close(udpFd)
             udpFd = -1
@@ -696,27 +693,9 @@ public final class HzStreamController: ObservableObject {
 
         let startPkt = makeStreamStartPacket()
 
-        // Trigger macOS's native Local Network permission dialog cleanly via Bonjour NWBrowser
-        if nwBrowser == nil {
-            let browser = NWBrowser(for: .bonjour(type: "_hzmod._udp", domain: nil), using: .udp)
-            browser.start(queue: netQueue)
-            self.nwBrowser = browser
-        }
-
-        let rc = sendUdpControl(startPkt)
-        if rc < 0 && errno == EHOSTUNREACH {
-            // Trigger native macOS Local Network permission dialog via Network.framework
-            let probe = NWConnection(
-                host: NWEndpoint.Host(host),
-                port: NWEndpoint.Port(rawValue: HzConstants.defaultUdpPort)!,
-                using: .udp
-            )
-            probe.start(queue: netQueue)
-            probe.send(content: startPkt, completion: .idempotent)
-            self.nwProbe = probe
-            stats.statusText = "Local Network blocked — Allow prompt (or enable HorizonMac/Terminal in Privacy & Security → Local Network)"
-        } else {
-            stats.statusText = "Handshaking UDP :\(localPort) → \(host):\(HzConstants.defaultUdpPort)..."
+        stats.statusText = "Waiting for video from \(host)…"
+        if sendUdpControl(startPkt) < 0 {
+            sendTcpControlOnce(host: host, pkt: startPkt)
         }
 
         // Retry handshake every 1s until frames arrive (survives macOS Local Network prompt & Wi-Fi drops)
@@ -726,13 +705,8 @@ public final class HzStreamController: ObservableObject {
                 guard let self, self.isConnected, self.protocolMode == .hz2026UDP else { return }
                 if self.stats.fpsTop == 0 && self.stats.fpsBot == 0 {
                     let pkt = self.makeStreamStartPacket()
-                    let sent = self.sendUdpControl(pkt)
-                    if sent < 0 && errno == EHOSTUNREACH {
-                        self.stats.statusText = "Blocked by macOS Local Network — allow HorizonMac in System Settings → Privacy & Security → Local Network"
-                    } else {
-                        // Also try TCP 6464 control fallback asynchronously
-                        self.sendTcpControlOnce(host: host, pkt: pkt)
-                    }
+                    self.sendUdpControl(pkt)
+                    self.sendTcpControlOnce(host: host, pkt: pkt)
                 }
             }
         }
@@ -753,28 +727,51 @@ public final class HzStreamController: ObservableObject {
     }
 
     private func sendTcpControlOnce(host: String, pkt: Data) {
-        netQueue.async {
-            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-            guard fd >= 0 else { return }
-            defer { Darwin.close(fd) }
-            var tv = timeval(tv_sec: 0, tv_usec: 400_000)
-            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-            var addr = sockaddr_in()
-            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = HzConstants.defaultCtrlPort.bigEndian
-            inet_pton(AF_INET, host, &addr.sin_addr)
-            let rc = withUnsafePointer(to: &addr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-            if rc == 0 {
-                pkt.withUnsafeBytes { raw in
-                    _ = Darwin.send(fd, raw.baseAddress, pkt.count, 0)
+        guard tcpControl == nil, let port = NWEndpoint.Port(rawValue: HzConstants.defaultCtrlPort) else { return }
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
+        tcpControl = connection
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            Task { @MainActor in
+                guard let self, let connection, self.tcpControl === connection else { return }
+                let waitingForVideo = self.stats.fpsTop == 0 && self.stats.fpsBot == 0
+                switch state {
+                case .ready:
+                    guard waitingForVideo else {
+                        self.finishTcpControl(connection)
+                        return
+                    }
+                    self.stats.statusText = "Connected to HzMod. Waiting for video…"
+                    connection.send(content: pkt, completion: .contentProcessed { [weak self, weak connection] _ in
+                        Task { @MainActor in
+                            guard let connection else { return }
+                            self?.finishTcpControl(connection)
+                        }
+                    })
+                case .waiting:
+                    guard waitingForVideo else { return }
+                    if connection.currentPath?.unsatisfiedReason == .localNetworkDenied {
+                        self.stats.statusText = "Local Network access denied. Allow HorizonMac in System Settings → Privacy & Security → Local Network."
+                    } else {
+                        self.stats.statusText = "Waiting for HzMod at \(host)…"
+                    }
+                case .failed, .cancelled:
+                    self.finishTcpControl(connection)
+                default:
+                    break
                 }
             }
         }
+        connection.start(queue: netQueue)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self, weak connection] in
+            guard let connection, connection.currentPath?.unsatisfiedReason != .localNetworkDenied else { return }
+            self?.finishTcpControl(connection)
+        }
+    }
+
+    private func finishTcpControl(_ connection: NWConnection) {
+        guard tcpControl === connection else { return }
+        tcpControl = nil
+        connection.cancel()
     }
 
     // Legacy HzMod / ChirunoMod TCP compatibility (port 6464) for side-by-side benchmarking
