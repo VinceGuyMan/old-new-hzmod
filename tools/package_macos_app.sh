@@ -2,28 +2,36 @@
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 BIN="$ROOT/macos-viewer/.build/release/HorizonMac"
-APP="$ROOT/build/HorizonMac.app"
+APP_NAME="${APP_NAME:-HorizonMac Live}"
+BUNDLE_ID="${BUNDLE_ID:-org.oldnewhzmod.horizonmac}"
+APP_VERSION="${APP_VERSION:-2.6.2}"
+APP="$ROOT/build/${APP_NAME}.app"
+
+if [ ! -x "$BIN" ]; then
+    echo "Release binary missing at $BIN. Run: swift build --package-path macos-viewer -c release" >&2
+    exit 1
+fi
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/HorizonMac"
 chmod +x "$APP/Contents/MacOS/HorizonMac"
 
-cat > "$APP/Contents/Info.plist" <<'EOF'
+cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>HorizonMac</string>
+    <string>${APP_NAME}</string>
     <key>CFBundleDisplayName</key>
-    <string>HorizonMac</string>
+    <string>${APP_NAME}</string>
     <key>CFBundleIdentifier</key>
-    <string>dev.hzmod2026.horizonmac</string>
+    <string>${BUNDLE_ID}</string>
     <key>CFBundleVersion</key>
-    <string>2.6.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.6.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleExecutable</key>
     <string>HorizonMac</string>
     <key>CFBundlePackageType</key>
@@ -44,5 +52,16 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 </dict>
 </plist>
 EOF
-codesign --force --deep --sign - "$APP"
-echo "Packaged & ad-hoc signed macOS app bundle: $APP"
+
+SIGN_ID="${CODESIGN_IDENTITY:-}"
+if [ -z "$SIGN_ID" ]; then
+    SIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null \
+        | awk -F'"' '/Apple Development:/{print $2; exit}')
+fi
+if [ -n "$SIGN_ID" ]; then
+    codesign --force --deep --sign "$SIGN_ID" "$APP"
+    echo "Packaged & signed ($SIGN_ID): $APP"
+else
+    codesign --force --deep --sign - "$APP"
+    echo "WARNING: No Apple Development identity found; ad-hoc signed $APP (macOS Local Network grants may not persist)" >&2
+fi
