@@ -620,8 +620,11 @@ struct TelemetryInspectorView: View {
                         metricCell("CODEC", "\(s.gspFormatName)·\(s.activeCodecTag)", .primary)
                     }
 
-                    if s.isHimem || t.core0Active || controller.frameGenEnabled || controller.textDebandEnabled {
+                    if s.isHimem || t.core0Active || t.govTier > 0 || controller.frameGenEnabled || controller.textDebandEnabled {
                         HStack(spacing: 6) {
+                            if t.govTier > 0 {
+                                badgePill(t.govTier >= 2 ? "DETAIL+" : "DETAIL", .green)
+                            }
                             if controller.frameGenEnabled {
                                 badgePill("60Hz FG", .purple)
                             }

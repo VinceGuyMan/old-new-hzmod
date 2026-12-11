@@ -176,6 +176,8 @@ public struct HzTelemetry: Sendable, Equatable {
     public var chunkKB: UInt8 = 0
     public var samplerAck: UInt8 = 0
     public var hasExt: Bool = false
+    /// 3DS quality governor tier (0 = fastest motion codec, 1 = Half-BC1 motion, 2 = + full-res text/HUD tiles)
+    public var govTier: UInt8 = 0
 
     public init(
         dmaUs: UInt32 = 0,
@@ -190,7 +192,8 @@ public struct HzTelemetry: Sendable, Equatable {
         core0Active: Bool = false,
         chunkKB: UInt8 = 0,
         samplerAck: UInt8 = 0,
-        hasExt: Bool = false
+        hasExt: Bool = false,
+        govTier: UInt8 = 0
     ) {
         self.dmaUs = dmaUs
         self.scanUs = scanUs
@@ -205,6 +208,7 @@ public struct HzTelemetry: Sendable, Equatable {
         self.chunkKB = chunkKB
         self.samplerAck = samplerAck
         self.hasExt = hasExt
+        self.govTier = govTier
     }
 }
 
@@ -1011,10 +1015,11 @@ public enum Hz26Codec {
                         loopUs: u32(tOff + 20),
                         sleepUs: u32(tOff + 24),
                         refineTiles: u16(tOff + 28),
-                        core0Active: bytes[tOff + 30] != 0,
+                        core0Active: (bytes[tOff + 30] & 1) != 0,
                         chunkKB: chunkAndSampler & 0x0F,
                         samplerAck: chunkAndSampler >> 4,
-                        hasExt: true
+                        hasExt: true,
+                        govTier: (bytes[tOff + 30] >> 1) & 3
                     )
                 } else {
                     telem = HzTelemetry(

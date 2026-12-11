@@ -85,6 +85,13 @@ static uint8_t  s_top_half_bc1[HZ26_TOP_TILES]; // Retain the palette during rol
 static uint32_t s_refine_cursor[2] = {0, 0};
 static uint16_t s_last_ref_tiles   = 0;
 
+// 30 fps quality governor (Auto Smart, top screen): spends spare frame time on detail.
+//   tier 0 = Half-BTC when moving (fastest), 1 = Half-BC1 4-color blocks, 2 = + full-res BC1 on text/HUD tiles
+static uint8_t  s_gov_tier    = 0;
+static uint8_t  s_gov_up      = 0;
+static uint8_t  s_gov_hold    = 0;
+static uint32_t s_gov_busy_us = 0;
+
 // Sliced bottom-screen accumulators (for 4-strips-per-loop mode)
 static uint8_t  s_bot_slice_cur = 0;
 static uint8_t  s_bot_pkt_idx   = 0;
@@ -1143,6 +1150,10 @@ static int capture_and_stream_screen(
             encode_mode = (dp_top >= 16u) ? 7 : 6;
         }
     }
+    // Governor: with spare frame time, moving tiles keep 4-color Half-BC1 instead of 2-color Half-BTC
+    int gov_tier = (!is_bot && qmode == 0 && dp_top < 45u) ? (int)s_gov_tier : 0;
+    if (gov_tier >= 1 && encode_mode == 7) encode_mode = 6;
+    uint16_t gov_full_rem = (gov_tier >= 2) ? 12u : 0u;
 
     int active_motion   = (!is_bot) ? (dp_top >= 18u) : (dp_bot >= 15u);
     int heavy_motion    = (!is_bot) && (dp_top >= 45u);
@@ -1320,6 +1331,11 @@ static int capture_and_stream_screen(
                 int tile_mode = encode_mode;
                 if (dirty_mask[ty]) {
                     dirty_total++;
+                    if (gov_tier >= 2 && !force_all) {
+                        uint8_t is_txt = (uint8_t)hz26_detect_text_half_tile(s_strip_rgb565 + ty * 8u, HZ26_SCREEN_H / 2u);
+                        s_tile_text[screen][tidx] = is_txt;
+                        if (is_txt && gov_full_rem) { gov_full_rem--; tile_mode = 3; }
+                    }
                 } else if (refinement) {
                     refine_total++;
                     tile_mode = (refinement == 2u) ? 0 : 3;
@@ -1422,6 +1438,21 @@ static int capture_and_stream_screen(
     s_st.last_dirty_pct[screen] = (uint8_t)((tot_dirty * 100u) / total_tiles);
     if (!is_bot) s_last_ref_tiles = tot_ref;
 
+    // Update quality governor from real frame cost (skip idle/keyframe frames so they cannot fool it)
+    if (!is_bot && qmode == 0 && !force_all && tot_dirty >= 8u) {
+        uint32_t busy = ticks_to_us(tot_dma + tot_scan + tot_enc) + s_last_net_us[0];
+        s_gov_busy_us = s_gov_busy_us ? ((s_gov_busy_us * 3u + busy) >> 2) : busy;
+        if (s_gov_hold) s_gov_hold--;
+        if (s_gov_busy_us > 27000u || s_last_eagain[0] > 0u) {
+            if (s_gov_tier) { s_gov_tier--; s_gov_hold = 60u; s_gov_busy_us = 0; }
+            s_gov_up = 0;
+        } else if (s_gov_busy_us < 20000u && !s_gov_hold) {
+            if (++s_gov_up >= 12u && s_gov_tier < 2u) { s_gov_tier++; s_gov_up = 0; s_gov_busy_us = 0; }
+        } else {
+            s_gov_up = 0;
+        }
+    }
+
     if (do_refine_sweep) {
         s_refine_cursor[screen] = (rc + 5u) % num_strips;
     }
@@ -1444,7 +1475,7 @@ static int capture_and_stream_screen(
     telem_ext.loop_us      = s_last_loop_us;
     telem_ext.sleep_us     = s_last_sleep_us;
     telem_ext.refine_tiles = tot_ref;
-    telem_ext.core0_active = (uint8_t)(s_core0_active ? 1 : 0);
+    telem_ext.core0_active = (uint8_t)((s_core0_active ? 1u : 0u) | ((uint32_t)s_gov_tier << 1));
     telem_ext.chunk_kb     = (uint8_t)((eff_chunk / 1024u)
                                     | (s_st.top_sampler << HZ26_TELEM_SAMPLER_SHIFT));
 

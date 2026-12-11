@@ -246,7 +246,7 @@ final class Hz26DecoderTests: XCTestCase {
         putU32(tOff + 20, 32000)  // loopUs
         putU32(tOff + 24, 3000)   // sleepUs
         putU16(tOff + 28, 18)     // refineTiles
-        pkt[tOff + 30] = 1        // core0Active
+        pkt[tOff + 30] = 1 | (2 << 1) // core0Active + governor tier 2
         pkt[tOff + 31] = 0x37     // box sampler acknowledgement + chunkKB
 
         let crc = pkt.withUnsafeBufferPointer { Hz26Codec.crc16($0, zeroRange: 14..<16) }
@@ -265,6 +265,7 @@ final class Hz26DecoderTests: XCTestCase {
         XCTAssertEqual(parsed?.telemetry?.sleepUs, 3000)
         XCTAssertEqual(parsed?.telemetry?.refineTiles, 18)
         XCTAssertEqual(parsed?.telemetry?.core0Active, true)
+        XCTAssertEqual(parsed?.telemetry?.govTier, 2)
         XCTAssertEqual(parsed?.telemetry?.chunkKB, 7)
         XCTAssertEqual(parsed?.telemetry?.samplerAck, HzTopSampler.box.rawValue)
         XCTAssertEqual(topBuf[0], 0xAAAA)

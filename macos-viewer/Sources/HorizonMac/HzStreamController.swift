@@ -1019,13 +1019,13 @@ public final class HzStreamController: ObservableObject {
                     let modeBadge = interlaced ? "\(codecTag) 2F" : codecTag
                     self.stats.statusText = "Streaming (\(fmtStr) · \(modeBadge))"
                     let line = String(
-                        format: "ts=%.0f ip=%@ mode=%d pkt=%@ top=%.1f bot=%.1f kbps=%.1f dirty=%.0f%% loss=%.2f%% dma=%.2f scan=%.2f enc=%.2f net=%.2f pkts=%d drops=%d ref=%d c0=%d codec=%@\n",
+                        format: "ts=%.0f ip=%@ mode=%d pkt=%@ top=%.1f bot=%.1f kbps=%.1f dirty=%.0f%% loss=%.2f%% dma=%.2f scan=%.2f enc=%.2f net=%.2f pkts=%d drops=%d ref=%d c0=%d tier=%d codec=%@\n",
                         Date().timeIntervalSince1970, self.hostIP, self.qualityMode.rawValue, self.packetSize.label,
                         fpsT, fpsB, kbps, dirtyPct, lossPct,
                         Double(telem.dmaUs) / 1000.0, Double(telem.scanUs) / 1000.0,
                         Double(telem.encodeUs) / 1000.0, Double(telem.netUs) / 1000.0,
                         Int(telem.pktsSent), Int(telem.eagainDrops), Int(telem.refineTiles),
-                        telem.core0Active ? 1 : 0, codecTag
+                        telem.core0Active ? 1 : 0, Int(telem.govTier), codecTag
                     )
                     if let d = line.data(using: .utf8) {
                         let p = "\(HzBenchmarkRunner.defaultBenchDir)/live_stats.txt"
