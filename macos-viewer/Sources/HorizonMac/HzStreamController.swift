@@ -351,6 +351,7 @@ public final class HzStreamController: ObservableObject {
     private var boundLocalPort: UInt16 = HzConstants.defaultUdpPort
     private var udpSource: DispatchSourceRead?
     private var tcpControl: NWConnection?
+    private var nwBrowser: NWBrowser?
     private var tcpTask: Task<Void, Never>?
     private var statsTimer: Timer?
     private var keepaliveTimer: Timer?
@@ -412,6 +413,8 @@ public final class HzStreamController: ObservableObject {
         udpSource = nil
         tcpControl?.cancel()
         tcpControl = nil
+        nwBrowser?.cancel()
+        nwBrowser = nil
         if udpFd >= 0 {
             close(udpFd)
             udpFd = -1
@@ -693,6 +696,12 @@ public final class HzStreamController: ObservableObject {
 
         let startPkt = makeStreamStartPacket()
 
+        if nwBrowser == nil {
+            let browser = NWBrowser(for: .bonjour(type: "_hzmod._udp", domain: nil), using: .udp)
+            browser.start(queue: netQueue)
+            self.nwBrowser = browser
+        }
+
         stats.statusText = "Waiting for video from \(host)…"
         if sendUdpControl(startPkt) < 0 {
             sendTcpControlOnce(host: host, pkt: startPkt)
@@ -707,6 +716,9 @@ public final class HzStreamController: ObservableObject {
                     let pkt = self.makeStreamStartPacket()
                     self.sendUdpControl(pkt)
                     self.sendTcpControlOnce(host: host, pkt: pkt)
+                } else if let browser = self.nwBrowser {
+                    browser.cancel()
+                    self.nwBrowser = nil
                 }
             }
         }
