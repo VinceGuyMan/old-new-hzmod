@@ -1,5 +1,6 @@
 #include "hz26_protocol.h"
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -478,12 +479,57 @@ static void test_protocol_structs(void) {
     assert(sizeof(Hz26TileHeader) == 4);
     assert(sizeof(Hz26Telemetry) == 16);
     assert(sizeof(Hz26TelemetryExt) == 16);
+    assert(sizeof(Hz26AudioHeader) == 16);
     assert(HZ26_UDP_JUMBO_MAX < 0x2000);
-    printf("[PASS] test_protocol_structs (ctrl=12B, telem=16B, ext=16B, jumbo=%dB)\n", HZ26_UDP_JUMBO_MAX);
+    printf("[PASS] test_protocol_structs (ctrl=12B, telem=16B, ext=16B, aud=16B, jumbo=%dB)\n", HZ26_UDP_JUMBO_MAX);
+}
+
+static void test_ima_adpcm_roundtrip_and_clamp(void) {
+    // 1. Extreme full-scale clamping edge test (must stay bit-exact locked and within int16 bounds)
+    Hz26ImaState clamp_enc = { 0, 0 }, clamp_dec = { 0, 0 };
+    for (int i = 0; i < 48; i++) {
+        int16_t s = (i < 24) ? 32767 : -32768;
+        uint8_t nib = hz26_ima_encode_sample(s, &clamp_enc);
+        int16_t d = hz26_ima_decode_sample(nib, &clamp_dec);
+        assert(d == clamp_enc.pred);
+    }
+    assert(clamp_dec.pred == clamp_enc.pred && clamp_dec.idx == clamp_enc.idx);
+
+    // 2. Smooth dual-tone stereo signal 640-frame roundtrip (seeded with initial sample like packet header)
+    int16_t src_l[640], src_r[640];
+    for (int i = 0; i < 640; i++) {
+        src_l[i] = (int16_t)(sin((double)i * 0.06) * 14000.0);
+        src_r[i] = (int16_t)(cos((double)i * 0.09) * 14000.0);
+    }
+
+    Hz26ImaState enc_l = { src_l[0], 0 }, enc_r = { src_r[0], 0 };
+    Hz26ImaState dec_l = { src_l[0], 0 }, dec_r = { src_r[0], 0 };
+    uint8_t packed[640];
+
+    for (int i = 0; i < 640; i++) {
+        uint8_t nl = hz26_ima_encode_sample(src_l[i], &enc_l);
+        uint8_t nr = hz26_ima_encode_sample(src_r[i], &enc_r);
+        packed[i] = (uint8_t)((nl & 0x0Fu) | ((nr & 0x0Fu) << 4));
+    }
+
+    double err_sq = 0.0;
+    for (int i = 0; i < 640; i++) {
+        int16_t dl = hz26_ima_decode_sample((uint8_t)(packed[i] & 0x0Fu), &dec_l);
+        int16_t dr = hz26_ima_decode_sample((uint8_t)(packed[i] >> 4), &dec_r);
+        double e0 = (double)(dl - src_l[i]);
+        double e1 = (double)(dr - src_r[i]);
+        err_sq += e0 * e0 + e1 * e1;
+    }
+    assert(dec_l.pred == enc_l.pred && dec_l.idx == enc_l.idx);
+    assert(dec_r.pred == enc_r.pred && dec_r.idx == enc_r.idx);
+    double rmse = sqrt(err_sq / (2.0 * 640.0));
+    assert(rmse < 700.0);
+    printf("[PASS] test_ima_adpcm_roundtrip_and_clamp (rmse=%.1f PCM units)\n", rmse);
 }
 
 int main(void) {
     test_protocol_structs();
+    test_ima_adpcm_roundtrip_and_clamp();
     test_all_gsp_pixel_formats();
     test_top_half_strip_samplers();
     test_packed_diagonal_matches_scalar();

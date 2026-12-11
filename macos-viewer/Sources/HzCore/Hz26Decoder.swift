@@ -13,6 +13,7 @@ public enum HzConstants {
 
     public static let udpMagic: UInt16 = 0x365A
     public static let dspProbeMagic: UInt16 = 0x3641
+    public static let audioMagic: UInt16 = 0x3642
     public static let ctrlMagic: UInt8 = 0x5A
     public static let defaultCtrlPort: UInt16 = 6464
     public static let defaultUdpPort: UInt16 = 6465
@@ -29,6 +30,7 @@ public enum HzConstants {
     public static let expRefinement: UInt8 = 1 << 1
     public static let expSlicedBot: UInt8 = 1 << 2
     public static let expBigSndbuf: UInt8 = 1 << 3
+    public static let expWirelessAudio: UInt8 = 1 << 4
 
     public static let botDivSmart: UInt8 = 0xFF
 }
@@ -289,7 +291,73 @@ public struct HzDspProbeReport: Sendable {
     }
 }
 
+public struct HzDecodedAudio: Sendable {
+    public let seq: UInt16
+    public let sampleRate: Int
+    public let stereoPCM: [Int16]
+}
+
 public enum Hz26Codec {
+    private static let imaIndexTable: [Int] = [
+        -1, -1, -1, -1, 2, 4, 6, 8,
+        -1, -1, -1, -1, 2, 4, 6, 8
+    ]
+    private static let imaStepTable: [Int32] = [
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+        50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230,
+        253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
+        1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327,
+        3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487,
+        12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+    ]
+
+    public static func decodeAudioPacket(_ data: Data) -> HzDecodedAudio? {
+        guard data.count >= 16 else { return nil }
+        return data.withUnsafeBytes { raw in
+            guard let b = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            let magic = UInt16(b[0]) | (UInt16(b[1]) << 8)
+            guard magic == HzConstants.audioMagic else { return nil }
+            let seq = UInt16(b[2]) | (UInt16(b[3]) << 8)
+            let rate = Int(UInt16(b[4]) | (UInt16(b[5]) << 8))
+            let channels = b[6]
+            let flags = b[7]
+            guard channels == 2, (flags & 1) != 0, rate > 0 else { return nil }
+            var predL = Int32(Int16(bitPattern: UInt16(b[8]) | (UInt16(b[9]) << 8)))
+            var predR = Int32(Int16(bitPattern: UInt16(b[10]) | (UInt16(b[11]) << 8)))
+            var idxL = min(88, Int(b[12]))
+            var idxR = min(88, Int(b[13]))
+            let frames = Int(UInt16(b[14]) | (UInt16(b[15]) << 8))
+            guard frames > 0, raw.count >= 16 + frames else { return nil }
+
+            var pcm = [Int16](repeating: 0, count: frames * 2)
+            for i in 0..<frames {
+                let packed = b[16 + i]
+                let nl = Int(packed & 0x0F)
+                let stepL = imaStepTable[idxL]
+                var dL = stepL >> 3
+                if (nl & 4) != 0 { dL &+= stepL }
+                if (nl & 2) != 0 { dL &+= stepL >> 1 }
+                if (nl & 1) != 0 { dL &+= stepL >> 2 }
+                predL = (nl & 8) != 0 ? (predL &- dL) : (predL &+ dL)
+                if predL > 32767 { predL = 32767 } else if predL < -32768 { predL = -32768 }
+                idxL = max(0, min(88, idxL + imaIndexTable[nl]))
+
+                let nr = Int(packed >> 4)
+                let stepR = imaStepTable[idxR]
+                var dR = stepR >> 3
+                if (nr & 4) != 0 { dR &+= stepR }
+                if (nr & 2) != 0 { dR &+= stepR >> 1 }
+                if (nr & 1) != 0 { dR &+= stepR >> 2 }
+                predR = (nr & 8) != 0 ? (predR &- dR) : (predR &+ dR)
+                if predR > 32767 { predR = 32767 } else if predR < -32768 { predR = -32768 }
+                idxR = max(0, min(88, idxR + imaIndexTable[nr]))
+
+                pcm[i * 2] = Int16(predL)
+                pcm[i * 2 + 1] = Int16(predR)
+            }
+            return HzDecodedAudio(seq: seq, sampleRate: rate, stereoPCM: pcm)
+        }
+    }
     private static let crc16Lut: [UInt16] = {
         var lut = [UInt16](repeating: 0, count: 256)
         for i in 0..<256 {

@@ -346,6 +346,7 @@ public final class HzStreamController: ObservableObject {
     }
 
     public let framebuffer = HzFramebufferStore()
+    public weak var audioMonitor: HzAudioMonitor?
 
     private let netQueue = DispatchQueue(label: "hzmod2026.net", qos: .userInteractive)
     private var udpFd: Int32 = -1
@@ -424,6 +425,7 @@ public final class HzStreamController: ObservableObject {
         tcpTask = nil
 
         isConnected = false
+        audioMonitor?.setWirelessStreaming(false)
         syncAdaptiveDetailMonitoring()
         stats.statusText = "Disconnected"
         stats.fpsTop = 0
@@ -517,6 +519,9 @@ public final class HzStreamController: ObservableObject {
             f |= HzConstants.expRefinement
         }
         if slicedBottomEnabled { f |= HzConstants.expSlicedBot }
+        if audioMonitor?.wirelessAudioEnabled ?? true {
+            f |= HzConstants.expWirelessAudio
+        }
         return f
     }
 
@@ -700,16 +705,18 @@ public final class HzStreamController: ObservableObject {
         inet_pton(AF_INET, host, &remote.sin_addr)
         self.targetAddr = remote
         self.udpFd = fd
+        audioMonitor?.setWirelessStreaming(true)
         syncAdaptiveDetailMonitoring()
 
         let botOnly = bottomOnlyFocus
+        let audioRef = self.audioMonitor
         netQueue.async { [weak self] in
             self?.latestBottomOnly = botOnly
             self?.latestTelem = HzTelemetry()
         }
         let measurement = adaptiveMeasurement
         let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: netQueue)
-        src.setEventHandler { [weak self, measurement] in
+        src.setEventHandler { [weak self, measurement, audioRef] in
             guard let self else { return }
             let cap = self.udpRecvBuf.count
             while true {
@@ -717,6 +724,13 @@ public final class HzStreamController: ObservableObject {
                 if n <= 0 { break }
                 let data = Data(bytes: self.udpRecvBuf, count: n)
                 self.bytesWindow += n
+                if n >= 16 &&
+                   self.udpRecvBuf[0] == UInt8(HzConstants.audioMagic & 0xFF) &&
+                   self.udpRecvBuf[1] == UInt8(HzConstants.audioMagic >> 8),
+                   let decoded = Hz26Codec.decodeAudioPacket(data) {
+                    audioRef?.enqueueWirelessAudio(decoded)
+                    continue
+                }
                 if n >= 124 &&
                    self.udpRecvBuf[0] == UInt8(HzConstants.dspProbeMagic & 0xFF) &&
                    self.udpRecvBuf[1] == UInt8(HzConstants.dspProbeMagic >> 8),

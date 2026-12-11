@@ -1,6 +1,7 @@
 import Foundation
 @preconcurrency import AVFoundation
 @preconcurrency import CoreMedia
+import HzCore
 import os
 
 public struct HzAudioInputDevice: Identifiable, Hashable {
@@ -77,9 +78,9 @@ private final class HzAudioRingBuffer: @unchecked Sendable {
         gain: Float
     ) {
         os_unfair_lock_lock(lock)
-        let highWater = max(targetDelayFrames + 2048, frames * 4)
+        let highWater = max(targetDelayFrames + 4800, frames * 8)
         if countFrames > highWater {
-            let skip = countFrames - max(targetDelayFrames, frames * 2)
+            let skip = countFrames - max(targetDelayFrames + 1920, frames * 4)
             readPos = (readPos + skip) % capacityFrames
             countFrames -= skip
         }
@@ -110,8 +111,15 @@ private final class HzAudioRingBuffer: @unchecked Sendable {
 }
 
 @MainActor
-public final class HzAudioMonitor: NSObject, ObservableObject {
+public final class HzAudioMonitor: NSObject, ObservableObject, @unchecked Sendable {
     @Published public private(set) var availableInputs: [HzAudioInputDevice] = []
+    @Published public var wirelessAudioEnabled: Bool = true {
+        didSet {
+            guard wirelessAudioEnabled != oldValue else { return }
+            reconfigurePipeline()
+        }
+    }
+    @Published public private(set) var isWirelessStreaming: Bool = false
     @Published public var selectedInputID: String = "off" {
         didSet {
             guard selectedInputID != oldValue else { return }
@@ -130,6 +138,10 @@ public final class HzAudioMonitor: NSObject, ObservableObject {
     @Published public private(set) var inputLevel: Float = 0.0
     @Published public private(set) var statusText: String = "Off"
 
+    public var isAnyAudioActive: Bool {
+        selectedInputID != "off" || (wirelessAudioEnabled && isWirelessStreaming)
+    }
+
     private nonisolated let ringBuffer = HzAudioRingBuffer()
     private let captureQueue = DispatchQueue(label: "hz.audio.capture", qos: .userInteractive)
     private var captureSession: AVCaptureSession?
@@ -139,13 +151,17 @@ public final class HzAudioMonitor: NSObject, ObservableObject {
     private var levelUpdateCounter: Int = 0
     private var smoothedLevel: Float = 0.0
 
-    // Lock-free atomic state shared with AVAudioSourceNode realtime render callback
-    private let stateLock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
-    private var renderGain: Float = 0.85
-    private var renderDelayFrames: Int = 1680
+    private struct RenderState: Sendable {
+        var gain: Float = 0.85
+        var delayFrames: Int = 1680
+        var sampleRateHz: Double = 48_000.0
+        var wirelessPacketSeen: Bool = false
+    }
+
+    // Lock-free atomic state shared with AVAudioSourceNode realtime render callback & netQueue
+    private nonisolated let renderState = OSAllocatedUnfairLock(initialState: RenderState())
 
     public override init() {
-        stateLock.initialize(to: os_unfair_lock())
         super.init()
         refreshDevices()
         NotificationCenter.default.addObserver(
@@ -166,8 +182,6 @@ public final class HzAudioMonitor: NSObject, ObservableObject {
         NotificationCenter.default.removeObserver(self)
         captureSession?.stopRunning()
         audioEngine?.stop()
-        stateLock.deinitialize(count: 1)
-        stateLock.deallocate()
     }
 
     @objc private func handleDeviceListChange() {
@@ -221,16 +235,30 @@ public final class HzAudioMonitor: NSObject, ObservableObject {
     private func syncRenderParameters() {
         let g: Float = isMuted ? 0.0 : max(0.0, min(1.5, volume))
         let df = max(0, Int((lipSyncDelayMs / 1000.0) * sampleRateHz))
-        os_unfair_lock_lock(stateLock)
-        renderGain = g
-        renderDelayFrames = df
-        os_unfair_lock_unlock(stateLock)
+        let sr = sampleRateHz
+        renderState.withLock { st in
+            st.gain = g
+            st.delayFrames = df
+            st.sampleRateHz = sr
+        }
+    }
+
+    public func setWirelessStreaming(_ active: Bool) {
+        guard isWirelessStreaming != active else { return }
+        isWirelessStreaming = active
+        renderState.withLock { $0.wirelessPacketSeen = false }
+        reconfigurePipeline()
     }
 
     private func reconfigurePipeline() {
         stop()
         let devID = selectedInputID
-        guard devID != "off" else { return }
+        if devID == "off" {
+            if wirelessAudioEnabled && isWirelessStreaming {
+                startWirelessOutputEngine()
+            }
+            return
+        }
 
         let status = AVCaptureDevice.authorizationStatus(for: .audio)
         switch status {
@@ -255,13 +283,7 @@ public final class HzAudioMonitor: NSObject, ObservableObject {
         }
     }
 
-    private func startPipeline(deviceID: String) {
-        guard let device = AVCaptureDevice(uniqueID: deviceID) else {
-            statusText = "Device Unavailable"
-            selectedInputID = "off"
-            return
-        }
-
+    private func attachAndStartEngine() -> Double? {
         let engine = AVAudioEngine()
         let hwFormat = engine.outputNode.outputFormat(forBus: 0)
         let rate = hwFormat.sampleRate > 8000 ? hwFormat.sampleRate : 48_000.0
@@ -275,23 +297,19 @@ public final class HzAudioMonitor: NSObject, ObservableObject {
             interleaved: false
         ) else {
             statusText = "Audio Format Error"
-            return
+            return nil
         }
 
         let rb = self.ringBuffer
-        let lockPtr = self.stateLock
-        let sn = AVAudioSourceNode(format: renderFormat) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
-            guard let self else { return noErr }
+        let stateBox = self.renderState
+        let sn = AVAudioSourceNode(format: renderFormat) { _, _, frameCount, audioBufferList -> OSStatus in
             let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
             guard abl.count >= 2,
                   let lPtr = abl[0].mData?.assumingMemoryBound(to: Float.self),
                   let rPtr = abl[1].mData?.assumingMemoryBound(to: Float.self) else {
                 return noErr
             }
-            os_unfair_lock_lock(lockPtr)
-            let g = self.renderGain
-            let delayF = self.renderDelayFrames
-            os_unfair_lock_unlock(lockPtr)
+            let (g, delayF) = stateBox.withLock { ($0.gain, $0.delayFrames) }
 
             rb.read(leftOut: lPtr, rightOut: rPtr, frames: Int(frameCount), targetDelayFrames: delayF, gain: g)
             return noErr
@@ -303,6 +321,87 @@ public final class HzAudioMonitor: NSObject, ObservableObject {
             try engine.start()
         } catch {
             statusText = "Engine Error: \(error.localizedDescription)"
+            return nil
+        }
+        self.audioEngine = engine
+        self.sourceNode = sn
+        return rate
+    }
+
+    private func startWirelessOutputEngine() {
+        guard attachAndStartEngine() != nil else { return }
+        self.statusText = "Wireless Ready (16.4 kHz)"
+    }
+
+    nonisolated public func enqueueWirelessAudio(_ audio: HzDecodedAudio) {
+        let inFrames = audio.stereoPCM.count / 2
+        guard inFrames > 1, audio.sampleRate > 0 else { return }
+
+        let (outRateRaw, firstPkt) = renderState.withLock { st in
+            let first = !st.wirelessPacketSeen
+            if first { st.wirelessPacketSeen = true }
+            return (st.sampleRateHz, first)
+        }
+        let outRate = outRateRaw > 8000 ? outRateRaw : 48_000.0
+
+        // Linear stereo resample (16,364 Hz -> HW sampleRate e.g. 48,000 Hz)
+        let ratio = Double(audio.sampleRate) / outRate
+        let outFrames = max(1, Int((Double(inFrames) / ratio).rounded()))
+        var outPCM = [Float](repeating: 0, count: outFrames * 2)
+        let scale: Float = 1.0 / 32768.0
+        var sumSq: Float = 0
+
+        audio.stereoPCM.withUnsafeBufferPointer { src in
+            for i in 0..<outFrames {
+                let pos = Double(i) * ratio
+                let idx0 = min(inFrames - 1, Int(pos))
+                let idx1 = min(inFrames - 1, idx0 + 1)
+                let frac = Float(pos - Double(idx0))
+
+                let l0 = Float(src[idx0 * 2]) * scale
+                let r0 = Float(src[idx0 * 2 + 1]) * scale
+                let l1 = Float(src[idx1 * 2]) * scale
+                let r1 = Float(src[idx1 * 2 + 1]) * scale
+
+                let l = l0 + (l1 - l0) * frac
+                let r = r0 + (r1 - r0) * frac
+                outPCM[i * 2] = l
+                outPCM[i * 2 + 1] = r
+                if (i & 15) == 0 {
+                    sumSq += l * l + r * r
+                }
+            }
+        }
+
+        outPCM.withUnsafeBufferPointer { ptr in
+            if let base = ptr.baseAddress {
+                ringBuffer.write(interleavedStereo: base, frames: outFrames)
+            }
+        }
+
+        let sampleCount = max(1, (outFrames + 15) / 16 * 2)
+        let rms = sqrt(sumSq / Float(sampleCount))
+        let norm = min(1.0, rms * 3.2)
+        let rateLabel = audio.sampleRate
+
+        Task { @MainActor [weak self] in
+            guard let self, self.selectedInputID == "off", self.wirelessAudioEnabled else { return }
+            self.smoothedLevel = self.smoothedLevel * 0.65 + norm * 0.35
+            self.inputLevel = self.smoothedLevel
+            if firstPkt || !self.statusText.hasPrefix("Live Wireless") {
+                self.statusText = "Live Wireless (\(rateLabel) Hz)"
+            }
+        }
+    }
+
+    private func startPipeline(deviceID: String) {
+        guard let device = AVCaptureDevice(uniqueID: deviceID) else {
+            statusText = "Device Unavailable"
+            selectedInputID = "off"
+            return
+        }
+
+        guard let rate = attachAndStartEngine(), let engine = self.audioEngine else {
             return
         }
 
@@ -339,8 +438,6 @@ public final class HzAudioMonitor: NSObject, ObservableObject {
         }
         session.addOutput(output)
 
-        self.audioEngine = engine
-        self.sourceNode = sn
         self.captureSession = session
         self.statusText = "Live (\(Int(rate)) Hz)"
 

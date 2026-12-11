@@ -77,6 +77,7 @@ typedef enum {
 #define HZ26_EXP_REFINEMENT     (1u << 1) // Progressive "sharp when still" tile refinement
 #define HZ26_EXP_SLICED_BOT     (1u << 2) // Capture 4/20 bottom strips per loop
 #define HZ26_EXP_BIG_SNDBUF     (1u << 3) // Best-effort SO_SNDBUF bump on UDP socket
+#define HZ26_EXP_WIRELESS_AUDIO (1u << 4) // Non-destructive Core-1 DSP stereo IMA-ADPCM audio UDP stream
 
 // Control commands sent from Mac -> 3DS over TCP 6464 (or UDP 6465)
 // Supports both legacy HzMod 0x7E, Hz26 8-byte (legacy), and Hz26 12-byte control packets
@@ -178,6 +179,23 @@ typedef struct __attribute__((packed)) {
     uint8_t  slice_data[512];
 } Hz26DspProbeReply;
 
+// Live stereo IMA-ADPCM audio packet (16B header + 640B stereo ADPCM = 656B every ~39.1 ms)
+#define HZ26_AUDIO_MAGIC        0x3642 // "B6" little-endian
+#define HZ26_AUDIO_FLAG_IMA     (1u << 0)
+
+typedef struct __attribute__((packed)) {
+    uint16_t magic;         // HZ26_AUDIO_MAGIC (0x3642)
+    uint16_t seq;           // Monotonic sequence number
+    uint16_t sample_rate;   // 16364 Hz (32728 / 2) or 32728 Hz
+    uint8_t  channels;      // 2 = stereo (L low nibble, R high nibble per byte)
+    uint8_t  flags;         // HZ26_AUDIO_FLAG_IMA
+    int16_t  pred_l;        // Initial IMA predictor L before sample 0
+    int16_t  pred_r;        // Initial IMA predictor R before sample 0
+    uint8_t  idx_l;         // Initial IMA step index L (0..88)
+    uint8_t  idx_r;         // Initial IMA step index R (0..88)
+    uint16_t sample_frames; // Number of stereo sample frames (1 byte per stereo frame)
+} Hz26AudioHeader;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(Hz26ControlPacket) == 12, "Hz26ControlPacket must be 12 bytes");
 _Static_assert(sizeof(Hz26UdpHeader)     == 16, "Hz26UdpHeader must be 16 bytes");
@@ -185,6 +203,7 @@ _Static_assert(sizeof(Hz26TileHeader)    == 4,  "Hz26TileHeader must be 4 bytes"
 _Static_assert(sizeof(Hz26Telemetry)     == 16, "Hz26Telemetry must be 16 bytes");
 _Static_assert(sizeof(Hz26TelemetryExt)  == 16, "Hz26TelemetryExt must be 16 bytes");
 _Static_assert(sizeof(Hz26DspProbeReply) == 636, "Hz26DspProbeReply must be 636 bytes");
+_Static_assert(sizeof(Hz26AudioHeader)   == 16, "Hz26AudioHeader must be 16 bytes");
 #endif
 
 // Codec & conversion API (implemented in codec_tile.c + armv6_simd.S)
@@ -328,6 +347,15 @@ int hz26_decode_tile(
     uint8_t codec,
     uint16_t *tile_out_256
 );
+
+// Stereo IMA-ADPCM encoder/decoder state & per-sample helpers
+typedef struct {
+    int32_t pred;
+    uint8_t idx;
+} Hz26ImaState;
+
+uint8_t hz26_ima_encode_sample(int16_t sample, Hz26ImaState *st);
+int16_t hz26_ima_decode_sample(uint8_t nibble, Hz26ImaState *st);
 
 #ifdef __cplusplus
 }

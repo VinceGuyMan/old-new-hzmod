@@ -77,7 +77,9 @@ struct MainView: View {
         .preferredColorScheme(.dark)
         .onAppear {
             NSApp?.appearance = NSAppearance(named: .darkAqua)
+            controller.audioMonitor = audio
         }
+        .onChange(of: audio.wirelessAudioEnabled) { _, _ in controller.pushSettingsUpdate() }
         .onChange(of: controller.qualityMode) { _, _ in controller.pushSettingsUpdate() }
         .onChange(of: controller.bottomMode) { _, _ in controller.pushSettingsUpdate() }
         .onChange(of: controller.packetSize) { _, _ in controller.pushSettingsUpdate() }
@@ -166,7 +168,7 @@ struct MainView: View {
             .frame(width: 116)
 
             Button {
-                if audio.selectedInputID == "off" {
+                if !audio.isAnyAudioActive && audio.selectedInputID == "off" && !audio.wirelessAudioEnabled {
                     withAnimation(.easeInOut(duration: 0.15)) {
                         showControlsPanel = true
                     }
@@ -174,12 +176,12 @@ struct MainView: View {
                     audio.isMuted.toggle()
                 }
             } label: {
-                Image(systemName: (audio.selectedInputID != "off" && !audio.isMuted) ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                Image(systemName: (audio.isAnyAudioActive && !audio.isMuted) ? "speaker.wave.2.fill" : "speaker.slash.fill")
             }
             .controlSize(.small)
             .fixedSize()
-            .tint((audio.selectedInputID != "off" && !audio.isMuted) ? .green : .secondary)
-            .help(audio.selectedInputID == "off" ? "Configure 3DS Line-In / USB Audio in Controls Sidebar" : (audio.isMuted ? "Unmute 3DS Audio" : "Mute 3DS Audio"))
+            .tint((audio.isAnyAudioActive && !audio.isMuted) ? .green : .secondary)
+            .help(audio.isAnyAudioActive ? (audio.isMuted ? "Unmute 3DS Audio" : "Mute 3DS Audio") : "3DS Audio ready — connect or configure in Controls Sidebar")
 
             Button {
                 saveScreenshot()
@@ -265,10 +267,14 @@ struct MainView: View {
                     }
                 }
 
-                PanelCard(title: "3DS Audio (Line-In / USB)") {
-                    labeledPicker("Input Device") {
+                PanelCard(title: "3DS Audio") {
+                    Toggle("Wireless 3DS Audio (Wi-Fi)", isOn: $audio.wirelessAudioEnabled)
+                        .font(.caption)
+                        .disabled(controller.protocolMode != .hz2026UDP)
+
+                    labeledPicker("Line-In Override") {
                         Picker("", selection: $audio.selectedInputID) {
-                            Text("Off (Muted)").tag("off")
+                            Text("Wireless / Off").tag("off")
                             ForEach(audio.availableInputs) { dev in
                                 Text(dev.name).tag(dev.id)
                             }
@@ -277,7 +283,7 @@ struct MainView: View {
                         .controlSize(.small)
                     }
 
-                    if audio.selectedInputID != "off" {
+                    if audio.isAnyAudioActive {
                         HStack(spacing: 6) {
                             GeometryReader { g in
                                 ZStack(alignment: .leading) {
@@ -332,7 +338,9 @@ struct MainView: View {
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("Plug 3.5mm cable from 3DS headphone jack into a USB Line-In adapter to hear zero-lag stereo audio.")
+                        Text(audio.wirelessAudioEnabled
+                             ? "Connect over HzMod 2026 UDP to stream wireless stereo DSP sound, or choose USB Line-In above."
+                             : "Enable Wireless 3DS Audio or plug a 3.5mm cable into a USB Line-In adapter.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
