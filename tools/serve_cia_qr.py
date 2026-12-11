@@ -132,7 +132,7 @@ def main():
     args = ap.parse_args()
 
     items = [
-        ("1. Base Sysmodule (Wireless 3DS Audio — research/wireless-audio)", "b-sys", "", "HzMod2026.cia", "TitleID 000401300CF02602 · Core-1 DSP Wireless Stereo IMA-ADPCM Audio (16.4 kHz UDP) + Zero-Hold CDMA"),
+        ("1. Base Sysmodule (Wireless 3DS Audio — research/wireless-audio)", "b-sys", "", "HzMod2026.cia", "TitleID 000401300CF02602 · Native 32.7 kHz Core-1 DSP Wireless Stereo IMA-ADPCM Audio + Zero-Hold CDMA"),
         ("2. Unified Launcher (64 MB + HIMEM 80 MB)", "b-sys", "", "HzLoad2026.cia", "Launch HOME/MGS3D (64 MB) OR APT-chainload to 80 MB HIMEM from one app"),
         ("3. Direct HIMEM Backup (80 MB)", "b-hi", "himem", "HzLoad2026_HIMEM.cia", "Direct 80 MB HIMEM shortcut (Pokémon Sun/Moon/USUM, Smash)"),
     ]

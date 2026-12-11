@@ -479,9 +479,9 @@ static void test_protocol_structs(void) {
     assert(sizeof(Hz26TileHeader) == 4);
     assert(sizeof(Hz26Telemetry) == 16);
     assert(sizeof(Hz26TelemetryExt) == 16);
-    assert(sizeof(Hz26AudioHeader) == 16);
+    assert(sizeof(Hz26AudioHeader) == 20);
     assert(HZ26_UDP_JUMBO_MAX < 0x2000);
-    printf("[PASS] test_protocol_structs (ctrl=12B, telem=16B, ext=16B, aud=16B, jumbo=%dB)\n", HZ26_UDP_JUMBO_MAX);
+    printf("[PASS] test_protocol_structs (ctrl=12B, telem=16B, ext=16B, aud=20B, jumbo=%dB)\n", HZ26_UDP_JUMBO_MAX);
 }
 
 static void test_ima_adpcm_roundtrip_and_clamp(void) {

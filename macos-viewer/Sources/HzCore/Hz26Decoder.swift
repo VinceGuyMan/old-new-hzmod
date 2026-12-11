@@ -294,6 +294,8 @@ public struct HzDspProbeReport: Sendable {
 public struct HzDecodedAudio: Sendable {
     public let seq: UInt16
     public let sampleRate: Int
+    public let dspOffset: UInt16
+    public let tapDrops: UInt16
     public let stereoPCM: [Int16]
 }
 
@@ -312,7 +314,7 @@ public enum Hz26Codec {
     ]
 
     public static func decodeAudioPacket(_ data: Data) -> HzDecodedAudio? {
-        guard data.count >= 16 else { return nil }
+        guard data.count >= 20 else { return nil }
         return data.withUnsafeBytes { raw in
             guard let b = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
             let magic = UInt16(b[0]) | (UInt16(b[1]) << 8)
@@ -327,11 +329,13 @@ public enum Hz26Codec {
             var idxL = min(88, Int(b[12]))
             var idxR = min(88, Int(b[13]))
             let frames = Int(UInt16(b[14]) | (UInt16(b[15]) << 8))
-            guard frames > 0, raw.count >= 16 + frames else { return nil }
+            let dspOffset = UInt16(b[16]) | (UInt16(b[17]) << 8)
+            let tapDrops = UInt16(b[18]) | (UInt16(b[19]) << 8)
+            guard frames > 0, raw.count >= 20 + frames else { return nil }
 
             var pcm = [Int16](repeating: 0, count: frames * 2)
             for i in 0..<frames {
-                let packed = b[16 + i]
+                let packed = b[20 + i]
                 let nl = Int(packed & 0x0F)
                 let stepL = imaStepTable[idxL]
                 var dL = stepL >> 3
@@ -355,7 +359,7 @@ public enum Hz26Codec {
                 pcm[i * 2] = Int16(predL)
                 pcm[i * 2 + 1] = Int16(predR)
             }
-            return HzDecodedAudio(seq: seq, sampleRate: rate, stereoPCM: pcm)
+            return HzDecodedAudio(seq: seq, sampleRate: rate, dspOffset: dspOffset, tapDrops: tapDrops, stereoPCM: pcm)
         }
     }
     private static let crc16Lut: [UInt16] = {

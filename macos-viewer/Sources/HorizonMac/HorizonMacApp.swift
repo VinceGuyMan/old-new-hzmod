@@ -330,7 +330,7 @@ struct MainView: View {
                                     .font(.caption2.monospaced())
                                     .foregroundStyle(.cyan)
                             }
-                            Slider(value: $audio.lipSyncDelayMs, in: 0.0...120.0, step: 5.0)
+                            Slider(value: $audio.lipSyncDelayMs, in: 20.0...160.0, step: 5.0)
                                 .controlSize(.mini)
                         }
 
@@ -346,13 +346,30 @@ struct MainView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    Button("Probe 3DS DSP") {
-                        controller.probe3dsDsp()
+                    HStack(spacing: 6) {
+                        Button("Probe 3DS DSP") {
+                            controller.probe3dsDsp()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!controller.isConnected || controller.protocolMode != .hz2026UDP)
+                        .help("Read-only check of 3DS DSP shared memory (0x1FF50000 / 0x1FF70000) without touching game sound")
+
+                        Button("Save 3s Audio Debug") {
+                            audio.startDebugCapture3s()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!controller.isConnected || !audio.isWirelessStreaming)
+                        .help("Capture 3s of raw decoded stereo PCM to build/bench/wireless_audio_debug.wav")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!controller.isConnected || controller.protocolMode != .hz2026UDP)
-                    .help("Read-only check of 3DS DSP shared memory (0x1FF50000 / 0x1FF70000) without touching game sound")
+
+                    if !audio.debugCaptureStatus.isEmpty {
+                        Text(audio.debugCaptureStatus)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.green)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
 
                     if !controller.dspProbeStatus.isEmpty {
                         Text(controller.dspProbeStatus)

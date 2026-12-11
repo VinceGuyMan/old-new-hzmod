@@ -120,7 +120,7 @@ static uint32_t          s_idle_streak       = 0;
 static uint32_t          s_send_err_streak   = 0;
 
 // Core-0 idle-time encoder thread state (opt-in via exp_flags & HZ26_EXP_CORE0_ENC)
-#define CORE0_STACK_U32 1536u // 6 KiB stack
+#define CORE0_STACK_U32 1024u // 4 KiB stack
 static u32      s_core0_stack[CORE0_STACK_U32] __attribute__((aligned(8)));
 static Handle   s_core0_thread = 0;
 static Handle   s_ev_enc_go    = 0;
@@ -129,12 +129,16 @@ static volatile int s_core0_active = 0;
 static volatile int s_core0_stop   = 0;
 static volatile int s_core0_zombie = 0;
 
-// Non-destructive Core-1 DSP shared-RAM wireless stereo audio tap (16,364 Hz IMA-ADPCM)
+// Non-destructive Core-1 DSP shared-RAM wireless stereo audio tap (native 32,728 Hz IMA-ADPCM)
 #define AUD_STACK_U32   256u // 1 KiB stack (zero soc/heap/IPC calls on tap thread)
-#define AUD_PKT_FRAMES  640u // 8 DSP frames x 80 stereo samples @ 16,364 Hz = 39.1 ms
-#define AUD_PKT_BYTES   ((uint16_t)(sizeof(Hz26AudioHeader) + AUD_PKT_FRAMES)) // 656 B
+#define AUD_PKT_FRAMES  1280u // 8 DSP frames x 160 native stereo samples @ 32,728 Hz = 39.1 ms
+#define AUD_PKT_BYTES   ((uint16_t)(sizeof(Hz26AudioHeader) + AUD_PKT_FRAMES)) // 1,300 B
+#define AUD_CAL_BASE    0x0980u
+#define AUD_CAL_CANDS   128u // 0x0980..0x0B7C in 4-byte steps (ends 0x0C00..0x0DFC)
 static u32              s_aud_stack[AUD_STACK_U32] __attribute__((aligned(8)));
 static uint8_t          s_aud_slots[2][AUD_PKT_BYTES] __attribute__((aligned(4)));
+static uint32_t         s_aud_seam_acc[AUD_CAL_CANDS];
+static int16_t          s_aud_prev_win[576]; // 1,152 B snapshot of 0x0980..0x0DFF
 static volatile uint16_t s_aud_slot_len[2] = {0, 0};
 static uint32_t         s_aud_wr_slot     = 0;
 static uint32_t         s_aud_rd_slot     = 0;
@@ -142,6 +146,7 @@ static Handle           s_aud_thread      = 0;
 static volatile int     s_aud_active      = 0;
 static volatile int     s_aud_stop        = 0;
 static uint16_t         s_aud_out_off     = 0x0B00u;
+static uint16_t         s_aud_tap_drops   = 0;
 static uint8_t          s_aud_off_locked  = 0;
 
 // Cross-core snapshot config written on Core 1, read by encoder on Core 0
@@ -628,36 +633,6 @@ static void flush_pending_audio(void) {
 
 static inline int32_t iabs32(int32_t x) { return x < 0 ? -x : x; }
 
-// Seam-continuity detector over 0x1FF50000 / 0x1FF70000: finds exact 640B stereo s16 PCM buffer
-static uint16_t detect_dsp_out_offset(const volatile uint8_t *cur, const volatile uint8_t *prev) {
-    uint16_t best_off = 0x0B00u;
-    uint32_t best_err = 0xFFFFFFFFu;
-    for (uint32_t off = 0x0900u; off <= 0x0D00u; off += 0x10u) {
-        const volatile int16_t *c = (const volatile int16_t *)(cur + off);
-        const volatile int16_t *p = (const volatile int16_t *)(prev + off);
-        int nz_head = 0, nz_tail = 0, chg = 0;
-        for (int k = 0; k < 16; k++) {
-            if (c[k] != 0) nz_head++;
-            if (c[304 + k] != 0) nz_tail++;
-        }
-        if (nz_head < 4 || nz_tail < 4) continue;
-        for (int k = 0; k < 320; k += 4) {
-            if (c[k] != p[k]) chg++;
-        }
-        if (chg < 24) continue;
-        // Second-order linear seam error at frame boundary p[159] -> c[0]
-        int32_t el = iabs32((int32_t)c[0] - (2 * (int32_t)p[318] - (int32_t)p[316]));
-        int32_t er = iabs32((int32_t)c[1] - (2 * (int32_t)p[319] - (int32_t)p[317]));
-        uint32_t err = (uint32_t)(el + er);
-        if (err < best_err || (err == best_err && off == 0x0B00u)) {
-            best_err = err;
-            best_off = (uint16_t)off;
-            s_aud_off_locked = 1;
-        }
-    }
-    return best_off;
-}
-
 static void audio_tap_entry(void *arg) {
     (void)arg;
     MemInfo mi5 = {0}, mi7 = {0};
@@ -673,10 +648,13 @@ static void audio_tap_entry(void *arg) {
     const volatile uint16_t *w5 = (const volatile uint16_t *)0x1FF50000u;
     const volatile uint16_t *w7 = (const volatile uint16_t *)0x1FF70000u;
 
-    uint16_t last_ctr = 0;
-    int      have_ctr = 0;
-    uint16_t pkt_seq  = 0;
-    uint32_t pkt_pos  = 0;
+    uint16_t last_ctr      = 0;
+    int      have_ctr      = 0;
+    int      have_prev_win = 0;
+    uint16_t prev_cal_ctr  = 0;
+    uint8_t  cal_frames    = 0;
+    uint16_t pkt_seq       = 0;
+    uint32_t pkt_pos       = 0;
     Hz26ImaState ima_l = {0, 0}, ima_r = {0, 0};
 
     while (!s_aud_stop) {
@@ -689,104 +667,174 @@ static void audio_tap_entry(void *arg) {
         uint16_t c7 = w7[0x7FFEu >> 1];
         if (c5 == 0 && c7 == 0) {
             have_ctr = 0;
+            have_prev_win = 0;
+            cal_frames = 0;
             s_aud_off_locked = 0;
             pkt_pos = 0;
             svcSleepThread(15000000LL);
             continue;
         }
 
-        const volatile uint8_t *todo_buf[2] = {NULL, NULL};
-        int todo_cnt = 0;
+        // Only ever read the NEWEST frozen bank (never the older bank the DSP may be overwriting)
+        int newest_is_7 = ((int16_t)(c7 - c5) > 0);
+        uint16_t cur_ctr = newest_is_7 ? c7 : c5;
+        const volatile uint8_t  *cur_buf = newest_is_7 ? b7 : b5;
+        const volatile uint16_t *cur_w   = newest_is_7 ? w7 : w5;
 
+        int process_frame = 0;
+        int consecutive_frame = 0;
         if (!have_ctr) {
-        resync_ctr:
-            if ((int16_t)(c5 - c7) == 1) {
-                if (!s_aud_off_locked) s_aud_out_off = detect_dsp_out_offset(b5, b7);
-                last_ctr = c5;
-                todo_buf[0] = b5;
-                todo_cnt = 1;
-            } else if ((int16_t)(c7 - c5) == 1) {
-                if (!s_aud_off_locked) s_aud_out_off = detect_dsp_out_offset(b7, b5);
-                last_ctr = c7;
-                todo_buf[0] = b7;
-                todo_cnt = 1;
-            } else {
-                last_ctr = ((int16_t)(c5 - c7) >= 0) ? c5 : c7;
-                todo_buf[0] = ((int16_t)(c5 - c7) >= 0) ? b5 : b7;
-                todo_cnt = 1;
-            }
             have_ctr = 1;
+            last_ctr = cur_ctr;
             pkt_pos = 0;
+            have_prev_win = 0;
+            cal_frames = 0;
+            process_frame = 1;
         } else {
-            int16_t d5 = (int16_t)(c5 - last_ctr);
-            int16_t d7 = (int16_t)(c7 - last_ctr);
-            if ((d5 == 1 && d7 == 2) || (d7 == 1 && d5 == 2)) {
-                todo_buf[0] = (d5 == 1) ? b5 : b7;
-                todo_buf[1] = (d5 == 1) ? b7 : b5;
-                todo_cnt = 2;
-                last_ctr = (d5 == 2) ? c5 : c7;
-                if (!s_aud_off_locked) s_aud_out_off = detect_dsp_out_offset(todo_buf[1], todo_buf[0]);
-            } else if (d5 == 1 || d7 == 1) {
-                todo_buf[0] = (d5 == 1) ? b5 : b7;
-                todo_cnt = 1;
-                last_ctr = (d5 == 1) ? c5 : c7;
-                if (!s_aud_off_locked) {
-                    const volatile uint8_t *prev = (d5 == 1) ? b7 : b5;
-                    if ((d5 == 1 && (int16_t)(c5 - c7) == 1) || (d7 == 1 && (int16_t)(c7 - c5) == 1)) {
-                        s_aud_out_off = detect_dsp_out_offset(todo_buf[0], prev);
+            int16_t d = (int16_t)(cur_ctr - last_ctr);
+            if (d == 1) {
+                last_ctr = cur_ctr;
+                process_frame = 1;
+                consecutive_frame = 1;
+            } else if (d > 1) {
+                s_aud_tap_drops = (uint16_t)(s_aud_tap_drops + (uint16_t)(d - 1));
+                last_ctr = cur_ctr;
+                process_frame = 1;
+            } else if (d < -4) {
+                s_aud_off_locked = 0;
+                have_prev_win = 0;
+                cal_frames = 0;
+                last_ctr = cur_ctr;
+                pkt_pos = 0;
+                process_frame = 1;
+            }
+        }
+
+        if (process_frame) {
+            // 1. Multi-frame (8-frame, 4-byte step) seam calibration before locking DSP output offset
+            if (!s_aud_off_locked) {
+                const volatile int16_t *cur_win = (const volatile int16_t *)(cur_buf + AUD_CAL_BASE);
+                if (!have_prev_win) {
+                    for (uint32_t i = 0; i < 576u; i++) s_aud_prev_win[i] = cur_win[i];
+                    if (cur_w[0x7FFEu >> 1] == cur_ctr) {
+                        have_prev_win = 1;
+                        prev_cal_ctr = cur_ctr;
+                        cal_frames = 0;
+                        memset(s_aud_seam_acc, 0, sizeof(s_aud_seam_acc));
+                    }
+                } else {
+                    if (consecutive_frame && cur_ctr == (uint16_t)(prev_cal_ctr + 1u)) {
+                        int active_cands = 0;
+                        for (uint32_t k = 0; k < AUD_CAL_CANDS; k++) {
+                            uint32_t wi = k * 2u;
+                            const volatile int16_t *c = cur_win + wi;
+                            const int16_t *p = s_aud_prev_win + wi;
+                            int nz_head = 0, nz_tail = 0;
+                            for (int j = 0; j < 8; j++) {
+                                if (c[j] != 0) nz_head++;
+                                if (c[312 + j] != 0) nz_tail++;
+                            }
+                            if (nz_head < 2 || nz_tail < 2 || c[0] == p[0] || c[318] == p[318]) {
+                                s_aud_seam_acc[k] += 0x40000u;
+                            } else {
+                                active_cands++;
+                                int32_t e0 = iabs32((int32_t)c[0] - (2 * (int32_t)p[318] - (int32_t)p[316]))
+                                           + iabs32((int32_t)c[1] - (2 * (int32_t)p[319] - (int32_t)p[317]));
+                                int32_t e1 = iabs32((int32_t)c[2] - (2 * (int32_t)c[0] - (int32_t)p[318]))
+                                           + iabs32((int32_t)c[3] - (2 * (int32_t)c[1] - (int32_t)p[319]));
+                                s_aud_seam_acc[k] += (uint32_t)(e0 + e1);
+                            }
+                        }
+                        if (active_cands > 0) cal_frames++;
+                    }
+                    for (uint32_t i = 0; i < 576u; i++) s_aud_prev_win[i] = cur_win[i];
+                    if (cur_w[0x7FFEu >> 1] != cur_ctr) {
+                        have_prev_win = 0;
+                        cal_frames = 0;
+                        memset(s_aud_seam_acc, 0, sizeof(s_aud_seam_acc));
+                    } else {
+                        prev_cal_ctr = cur_ctr;
+                        if (cal_frames >= 8u) {
+                            uint32_t best_k = 0;
+                            uint32_t best_err = 0xFFFFFFFFu;
+                            for (uint32_t k = 0; k < AUD_CAL_CANDS; k++) {
+                                if (s_aud_seam_acc[k] < best_err) {
+                                    best_err = s_aud_seam_acc[k];
+                                    best_k = k;
+                                }
+                            }
+                            if (best_err < 0x40000u) {
+                                s_aud_out_off = (uint16_t)(AUD_CAL_BASE + best_k * 4u);
+                                s_aud_off_locked = 1;
+                            } else {
+                                cal_frames = 0;
+                                memset(s_aud_seam_acc, 0, sizeof(s_aud_seam_acc));
+                            }
+                        }
                     }
                 }
-            } else if (d5 > 2 || d7 > 2 || d5 < -4 || d7 < -4) {
-                s_aud_off_locked = 0;
-                goto resync_ctr;
             }
-        }
 
-        for (int f = 0; f < todo_cnt && !s_aud_stop; f++) {
-            const volatile int16_t *pcm = (const volatile int16_t *)(todo_buf[f] + s_aud_out_off);
+            // 2. Seqlock-protected native 32,728 Hz stereo IMA-ADPCM encode (160 frames/tick)
+            const volatile int16_t *pcm = (const volatile int16_t *)(cur_buf + s_aud_out_off);
+            int can_write = 1;
             if (pkt_pos == 0) {
                 if (s_aud_slot_len[s_aud_wr_slot] != 0) {
-                    continue; // Main thread busy; drop clean packet rather than blocking DSP poll
+                    s_aud_tap_drops++;
+                    can_write = 0; // Main thread busy; skip cleanly without blocking DSP poll
+                } else {
+                    if (pkt_seq == 0) {
+                        ima_l.pred = pcm[0]; ima_l.idx = 0;
+                        ima_r.pred = pcm[1]; ima_r.idx = 0;
+                    }
+                    Hz26AudioHeader *hdr = (Hz26AudioHeader *)s_aud_slots[s_aud_wr_slot];
+                    hdr->magic         = HZ26_AUDIO_MAGIC;
+                    hdr->seq           = pkt_seq;
+                    hdr->sample_rate   = 32728u;
+                    hdr->channels      = 2u;
+                    hdr->flags         = HZ26_AUDIO_FLAG_IMA;
+                    hdr->pred_l        = (int16_t)ima_l.pred;
+                    hdr->pred_r        = (int16_t)ima_r.pred;
+                    hdr->idx_l         = ima_l.idx;
+                    hdr->idx_r         = ima_r.idx;
+                    hdr->sample_frames = AUD_PKT_FRAMES;
+                    hdr->dsp_offset    = s_aud_out_off;
+                    hdr->tap_drops     = s_aud_tap_drops;
                 }
-                if (pkt_seq == 0) {
-                    ima_l.pred = (pcm[0] + pcm[2]) >> 1; ima_l.idx = 0;
-                    ima_r.pred = (pcm[1] + pcm[3]) >> 1; ima_r.idx = 0;
-                }
-                Hz26AudioHeader *hdr = (Hz26AudioHeader *)s_aud_slots[s_aud_wr_slot];
-                hdr->magic         = HZ26_AUDIO_MAGIC;
-                hdr->seq           = pkt_seq;
-                hdr->sample_rate   = 16364u;
-                hdr->channels      = 2u;
-                hdr->flags         = HZ26_AUDIO_FLAG_IMA;
-                hdr->pred_l        = (int16_t)ima_l.pred;
-                hdr->pred_r        = (int16_t)ima_r.pred;
-                hdr->idx_l         = ima_l.idx;
-                hdr->idx_r         = ima_r.idx;
-                hdr->sample_frames = AUD_PKT_FRAMES;
             }
 
-            uint8_t *out = s_aud_slots[s_aud_wr_slot] + sizeof(Hz26AudioHeader) + pkt_pos;
-            for (uint32_t s = 0; s < 80u; s++) {
-                const uint32_t base = s * 4u;
-                int16_t sl = (int16_t)(((int32_t)pcm[base + 0] + (int32_t)pcm[base + 2]) >> 1);
-                int16_t sr = (int16_t)(((int32_t)pcm[base + 1] + (int32_t)pcm[base + 3]) >> 1);
-                uint8_t nl = hz26_ima_encode_sample(sl, &ima_l);
-                uint8_t nr = hz26_ima_encode_sample(sr, &ima_r);
-                out[s] = (uint8_t)((nl & 0x0Fu) | ((nr & 0x0Fu) << 4));
-            }
-            pkt_pos += 80u;
-
-            if (pkt_pos >= AUD_PKT_FRAMES) {
-                pkt_seq++;
-                pkt_pos = 0;
+            if (can_write) {
+                Hz26ImaState saved_l = ima_l;
+                Hz26ImaState saved_r = ima_r;
+                uint8_t *out = s_aud_slots[s_aud_wr_slot] + sizeof(Hz26AudioHeader) + pkt_pos;
+                for (uint32_t s = 0; s < 160u; s++) {
+                    int16_t sl = pcm[s * 2u + 0u];
+                    int16_t sr = pcm[s * 2u + 1u];
+                    uint8_t nl = hz26_ima_encode_sample(sl, &ima_l);
+                    uint8_t nr = hz26_ima_encode_sample(sr, &ima_r);
+                    out[s] = (uint8_t)((nl & 0x0Fu) | ((nr & 0x0Fu) << 4));
+                }
                 __sync_synchronize();
-                s_aud_slot_len[s_aud_wr_slot] = AUD_PKT_BYTES;
-                __sync_synchronize();
-                s_aud_wr_slot ^= 1u;
+                if (cur_w[0x7FFEu >> 1] != cur_ctr) {
+                    // Bank rolled mid-read: rollback ADPCM state & discard frame cleanly
+                    ima_l = saved_l;
+                    ima_r = saved_r;
+                    s_aud_tap_drops++;
+                } else {
+                    pkt_pos += 160u;
+                    if (pkt_pos >= AUD_PKT_FRAMES) {
+                        pkt_seq++;
+                        pkt_pos = 0;
+                        __sync_synchronize();
+                        s_aud_slot_len[s_aud_wr_slot] = AUD_PKT_BYTES;
+                        __sync_synchronize();
+                        s_aud_wr_slot ^= 1u;
+                    }
+                }
             }
         }
 
-        svcSleepThread(2500000LL); // ~2.5 ms poll so alternating 4.888 ms banks never miss a frame
+        svcSleepThread(1500000LL); // ~1.5 ms poll against 4.888 ms alternating DSP banks
     }
     svcExitThread();
 }
@@ -1508,6 +1556,8 @@ static void start_audio_thread(void) {
     s_aud_slot_len[1] = 0;
     s_aud_wr_slot = 0;
     s_aud_rd_slot = 0;
+    s_aud_out_off = 0x0B00u;
+    s_aud_tap_drops = 0;
     s_aud_off_locked = 0;
     __sync_synchronize();
     // Priority 0x35 on Core 1: reliably samples 4.888 ms DSP frames without touching soc:U or Core 0

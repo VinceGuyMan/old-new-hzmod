@@ -179,14 +179,14 @@ typedef struct __attribute__((packed)) {
     uint8_t  slice_data[512];
 } Hz26DspProbeReply;
 
-// Live stereo IMA-ADPCM audio packet (16B header + 640B stereo ADPCM = 656B every ~39.1 ms)
+// Live stereo IMA-ADPCM audio packet (20B header + 1280B stereo ADPCM = 1300B every ~39.1 ms)
 #define HZ26_AUDIO_MAGIC        0x3642 // "B6" little-endian
 #define HZ26_AUDIO_FLAG_IMA     (1u << 0)
 
 typedef struct __attribute__((packed)) {
     uint16_t magic;         // HZ26_AUDIO_MAGIC (0x3642)
     uint16_t seq;           // Monotonic sequence number
-    uint16_t sample_rate;   // 16364 Hz (32728 / 2) or 32728 Hz
+    uint16_t sample_rate;   // 32728 Hz native stereo (or 16364 Hz)
     uint8_t  channels;      // 2 = stereo (L low nibble, R high nibble per byte)
     uint8_t  flags;         // HZ26_AUDIO_FLAG_IMA
     int16_t  pred_l;        // Initial IMA predictor L before sample 0
@@ -194,6 +194,8 @@ typedef struct __attribute__((packed)) {
     uint8_t  idx_l;         // Initial IMA step index L (0..88)
     uint8_t  idx_r;         // Initial IMA step index R (0..88)
     uint16_t sample_frames; // Number of stereo sample frames (1 byte per stereo frame)
+    uint16_t dsp_offset;    // Locked byte offset inside 0x1FF50000 / 0x1FF70000
+    uint16_t tap_drops;     // Cumulative Core-1 DSP tap skips / overflows
 } Hz26AudioHeader;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -203,7 +205,7 @@ _Static_assert(sizeof(Hz26TileHeader)    == 4,  "Hz26TileHeader must be 4 bytes"
 _Static_assert(sizeof(Hz26Telemetry)     == 16, "Hz26Telemetry must be 16 bytes");
 _Static_assert(sizeof(Hz26TelemetryExt)  == 16, "Hz26TelemetryExt must be 16 bytes");
 _Static_assert(sizeof(Hz26DspProbeReply) == 636, "Hz26DspProbeReply must be 636 bytes");
-_Static_assert(sizeof(Hz26AudioHeader)   == 16, "Hz26AudioHeader must be 16 bytes");
+_Static_assert(sizeof(Hz26AudioHeader)   == 20, "Hz26AudioHeader must be 20 bytes");
 #endif
 
 // Codec & conversion API (implemented in codec_tile.c + armv6_simd.S)

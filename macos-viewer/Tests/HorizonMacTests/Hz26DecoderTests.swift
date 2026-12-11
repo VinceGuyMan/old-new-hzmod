@@ -491,12 +491,12 @@ final class Hz26DecoderTests: XCTestCase {
     }
 
     func testWirelessAudioPacketDecode() {
-        let frames = 640
-        var bytes = [UInt8](repeating: 0, count: 16 + frames)
+        let frames = 1280
+        var bytes = [UInt8](repeating: 0, count: 20 + frames)
         bytes[0] = UInt8(HzConstants.audioMagic & 0xFF)
         bytes[1] = UInt8(HzConstants.audioMagic >> 8)
         bytes[2] = 7; bytes[3] = 0 // seq = 7
-        bytes[4] = UInt8(16364 & 0xFF); bytes[5] = UInt8(16364 >> 8) // 16364 Hz
+        bytes[4] = UInt8(32728 & 0xFF); bytes[5] = UInt8(32728 >> 8) // 32728 Hz
         bytes[6] = 2 // stereo
         bytes[7] = 1 // IMA-ADPCM flag
         let pL = UInt16(bitPattern: 1000)
@@ -506,17 +506,21 @@ final class Hz26DecoderTests: XCTestCase {
         bytes[12] = 10 // idxL
         bytes[13] = 10 // idxR
         bytes[14] = UInt8(frames & 0xFF); bytes[15] = UInt8(frames >> 8)
+        bytes[16] = 0x00; bytes[17] = 0x0B // dspOffset = 0x0B00
+        bytes[18] = 2; bytes[19] = 0 // tapDrops = 2
         for i in 0..<frames {
             // Alternating positive / negative steps on L vs opposite phase on R
             let nl: UInt8 = (i % 2 == 0) ? 0x05 : 0x0D
             let nr: UInt8 = (i % 2 == 0) ? 0x0D : 0x05
-            bytes[16 + i] = nl | (nr << 4)
+            bytes[20 + i] = nl | (nr << 4)
         }
 
         let decoded = Hz26Codec.decodeAudioPacket(Data(bytes))
         XCTAssertNotNil(decoded)
         XCTAssertEqual(decoded?.seq, 7)
-        XCTAssertEqual(decoded?.sampleRate, 16364)
+        XCTAssertEqual(decoded?.sampleRate, 32728)
+        XCTAssertEqual(decoded?.dspOffset, 0x0B00)
+        XCTAssertEqual(decoded?.tapDrops, 2)
         XCTAssertEqual(decoded?.stereoPCM.count, frames * 2)
         XCTAssertNotEqual(decoded?.stereoPCM[0], 0)
         XCTAssertNotEqual(decoded?.stereoPCM[1], 0)
