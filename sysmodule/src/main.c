@@ -273,6 +273,124 @@ static int dma_copy_chunk(u32 pid, u32 src_addr, void *dst_buf, u32 bytes) {
     return (wr == 0 || state == DMASTATE_DONE) ? 1 : 0;
 }
 
+static void run_dsp_probe(const HzSockAddrIn *peer, uint16_t reply_port_host, uint8_t mode, uint8_t bank) {
+    if (s_udp_fd < 0) return;
+    Hz26DspProbeReply *rep = (Hz26DspProbeReply *)s_udp_pkt;
+    memset(rep, 0, sizeof(*rep));
+    rep->magic = HZ26_DSP_PROBE_MAGIC;
+    rep->mode  = mode;
+    rep->bank  = bank;
+
+    MemInfo mi5 = {0}, mi7 = {0};
+    PageInfo pi5 = {0}, pi7 = {0};
+    rep->q5_rc    = (int32_t)svcQueryMemory(&mi5, &pi5, 0x1FF50000u);
+    rep->q5_state = mi5.state;
+    rep->q5_perm  = mi5.perm;
+    rep->q7_rc    = (int32_t)svcQueryMemory(&mi7, &pi7, 0x1FF70000u);
+    rep->q7_state = mi7.state;
+    rep->q7_perm  = mi7.perm;
+
+    int q5_ok = R_SUCCEEDED((Result)rep->q5_rc) && ((mi5.perm & MEMPERM_READ) != 0);
+    int q7_ok = R_SUCCEEDED((Result)rep->q7_rc) && ((mi7.perm & MEMPERM_READ) != 0);
+
+    if (q5_ok && mode == 0xFFu) {
+        const volatile uint8_t  *b5   = (const volatile uint8_t  *)0x1FF50000u;
+        const volatile uint16_t *w5   = (const volatile uint16_t *)0x1FF50000u;
+        const volatile uint16_t *w7   = q7_ok ? (const volatile uint16_t *)0x1FF70000u : NULL;
+
+        uint32_t h0[128];
+        for (uint32_t blk = 0; blk < 128u; blk++) {
+            uint32_t h = 2166136261u;
+            const volatile uint8_t *p = b5 + blk * 256u;
+            for (uint32_t k = 0; k < 256u; k++) {
+                h ^= p[k];
+                h *= 16777619u;
+            }
+            h0[blk] = h;
+        }
+
+        uint16_t cand_off[32];
+        uint16_t cand_a0[32];
+        uint32_t nc = 0;
+        if (w7) {
+            for (uint32_t idx = 0; idx < 16384u && nc < 32u; idx++) {
+                uint16_t a = w5[idx];
+                uint16_t b = w7[idx];
+                if (a != 0 && b != 0 && ((a ^ b) & 1u) == 1u &&
+                    (a == (uint16_t)(b + 1u) || b == (uint16_t)(a + 1u))) {
+                    cand_off[nc] = (uint16_t)(idx * 2u);
+                    cand_a0[nc]  = a;
+                    nc++;
+                }
+            }
+        }
+
+        svcSleepThread(10000000LL); // ~10 ms (~2 DSP frames at 4.888 ms/frame)
+
+        uint32_t best_blk = 0;
+        uint32_t best_score = 0;
+        for (uint32_t blk = 0; blk < 128u; blk++) {
+            uint32_t h = 2166136261u;
+            const volatile uint8_t *p = b5 + blk * 256u;
+            for (uint32_t k = 0; k < 256u; k++) {
+                h ^= p[k];
+                h *= 16777619u;
+            }
+            if (h != h0[blk]) {
+                rep->changed_mask[blk >> 5] |= (1u << (blk & 31u));
+                rep->changed_blocks++;
+                uint32_t nz = 0;
+                const volatile int16_t *s16 = (const volatile int16_t *)p;
+                for (uint32_t k = 0; k < 128u; k++) {
+                    if (s16[k] != 0 && s16[k] != -1) nz++;
+                }
+                if (nz > best_score) {
+                    best_score = nz;
+                    best_blk   = blk;
+                }
+            }
+        }
+
+        if (w7) {
+            for (uint32_t c = 0; c < nc && rep->cand_count < 12u; c++) {
+                uint32_t idx = cand_off[c] >> 1;
+                uint16_t a1  = w5[idx];
+                uint16_t b1  = w7[idx];
+                uint16_t dt  = (uint16_t)(a1 - cand_a0[c]);
+                if (dt >= 1u && dt <= 8u) {
+                    uint16_t slot = rep->cand_count++;
+                    rep->cand_off[slot] = cand_off[c];
+                    rep->cand_v5[slot]  = a1;
+                    rep->cand_v7[slot]  = b1;
+                }
+            }
+        }
+
+        uint32_t off = best_blk * 256u;
+        if (off > 0x7E00u) off = 0x7E00u;
+        rep->slice_off = (uint16_t)off;
+        rep->slice_len = 512u;
+        for (uint32_t k = 0; k < 512u; k++) {
+            rep->slice_data[k] = b5[off + k];
+        }
+    } else if (mode < 64u) {
+        int ok = (bank == 0) ? q5_ok : q7_ok;
+        if (ok) {
+            const volatile uint8_t *src = (const volatile uint8_t *)(bank == 0 ? 0x1FF50000u : 0x1FF70000u);
+            uint32_t off = (uint32_t)mode * 512u;
+            rep->slice_off = (uint16_t)off;
+            rep->slice_len = 512u;
+            for (uint32_t k = 0; k < 512u; k++) {
+                rep->slice_data[k] = src[off + k];
+            }
+        }
+    }
+
+    HzSockAddrIn dst = *peer;
+    dst.port_be = hz_htons(reply_port_host ? reply_port_host : HZ26_DATA_UDP_PORT);
+    hz_soc_sendto(s_udp_fd, rep, sizeof(*rep), &dst);
+}
+
 static void handle_control_packet(const uint8_t *buf, int len, const HzSockAddrIn *peer) {
     if (len < HZ26_CTRL_LEGACY_SIZE) return;
     const Hz26ControlPacket *cp = (const Hz26ControlPacket *)buf;
@@ -337,6 +455,9 @@ static void handle_control_packet(const uint8_t *buf, int len, const HzSockAddrI
     case HZ26_CTRL_CMD_KEYFRAME:
         s_cfg_pending.force_kf_gen[0]++;
         s_cfg_pending.force_kf_gen[1]++;
+        break;
+    case HZ26_CTRL_CMD_PROBE_DSP:
+        run_dsp_probe(peer, cp->udp_port, cp->screen_mask, cp->quality_mode);
         break;
     default:
         break;

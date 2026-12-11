@@ -460,4 +460,33 @@ final class Hz26DecoderTests: XCTestCase {
         XCTAssertEqual(topQual[1], 1)
         XCTAssertEqual(topQual[5], 2)
     }
+
+    func testDspProbeReplyParsing() {
+        var bytes = [UInt8](repeating: 0, count: 636)
+        bytes[0] = UInt8(HzConstants.dspProbeMagic & 0xFF)
+        bytes[1] = UInt8(HzConstants.dspProbeMagic >> 8)
+        bytes[2] = 0xFF
+        bytes[3] = 0
+        bytes[12] = 0x03 // q5Perm
+        bytes[24] = 0x03 // q7Perm
+        bytes[28] = 4; bytes[29] = 0 // changedBlocks = 4
+        bytes[30] = 1; bytes[31] = 0 // candCount = 1
+        bytes[32] = 0x05 // bits 0 and 2 changed -> 0x0000, 0x0200
+        bytes[48] = 0x00; bytes[49] = 0x00 // offset 0
+        bytes[72] = 0x18; bytes[73] = 0x00 // v5 = 24
+        bytes[96] = 0x17; bytes[97] = 0x00 // v7 = 23
+        bytes[120] = 0x00; bytes[121] = 0x10 // sliceOffset = 0x1000
+        bytes[122] = 0x00; bytes[123] = 0x02 // sliceLen = 512
+        bytes[124] = 0x39; bytes[125] = 0x05 // sample[0] = 1337
+
+        let rep = Hz26Codec.parseDspProbeReply(Data(bytes))
+        XCTAssertNotNil(rep)
+        XCTAssertEqual(rep?.changedBlocks, 4)
+        XCTAssertEqual(rep?.changedOffsets, [0x0000, 0x0200])
+        XCTAssertEqual(rep?.counters.first?.v5, 24)
+        XCTAssertEqual(rep?.counters.first?.v7, 23)
+        XCTAssertEqual(rep?.sliceOffset, 0x1000)
+        XCTAssertEqual(rep?.sliceData.count, 512)
+        XCTAssertTrue(rep?.summaryLine.contains("q5=R q7=R") ?? false)
+    }
 }

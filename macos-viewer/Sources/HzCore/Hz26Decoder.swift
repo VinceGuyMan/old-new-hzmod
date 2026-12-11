@@ -12,6 +12,7 @@ public enum HzConstants {
     public static let botTiles = tilesY * botStrips       // 300
 
     public static let udpMagic: UInt16 = 0x365A
+    public static let dspProbeMagic: UInt16 = 0x3641
     public static let ctrlMagic: UInt8 = 0x5A
     public static let defaultCtrlPort: UInt16 = 6464
     public static let defaultUdpPort: UInt16 = 6465
@@ -70,6 +71,7 @@ public enum HzControlCommand: UInt8, Sendable {
     case stop = 0x02
     case keyframe = 0x03
     case ping = 0x04
+    case probeDsp = 0x05
 }
 
 public enum HzTopSampler: UInt8, CaseIterable, Identifiable, Sendable {
@@ -216,6 +218,75 @@ public struct HzParsedPacket: Sendable {
     public let telemetry: HzTelemetry?
     public let tilesApplied: Int
     public let lastCodec: HzTileCodec?
+}
+
+public struct HzDspProbeReport: Sendable {
+    public struct CounterCandidate: Sendable {
+        public let offset: UInt16
+        public let v5: UInt16
+        public let v7: UInt16
+    }
+
+    public let mode: UInt8
+    public let bank: UInt8
+    public let q5Rc: Int32
+    public let q5State: UInt32
+    public let q5Perm: UInt32
+    public let q7Rc: Int32
+    public let q7State: UInt32
+    public let q7Perm: UInt32
+    public let changedBlocks: UInt16
+    public let changedOffsets: [UInt16]
+    public let counters: [CounterCandidate]
+    public let sliceOffset: UInt16
+    public let sliceData: Data
+
+    public var summaryLine: String {
+        let ok5 = (q5Rc == 0 && (q5Perm & 1) != 0)
+        let ok7 = (q7Rc == 0 && (q7Perm & 1) != 0)
+        if !ok5 {
+            return String(format: "DSP unmapped (q5=0x%08X perm=%u)", UInt32(bitPattern: q5Rc), q5Perm)
+        }
+        let cntStr = counters.first.map { String(format: "+0x%04X=%u/%u", $0.offset, $0.v5, $0.v7) } ?? "none"
+        return String(format: "q5=%@ q7=%@ · chg=%u blks · tick=%@ · slice=0x%04X",
+                      ok5 ? "R" : "no", ok7 ? "R" : "no", changedBlocks, cntStr, sliceOffset)
+    }
+
+    public var detailedText: String {
+        var lines: [String] = []
+        lines.append("=== HzMod 2026 Read-Only DSP Shared-Memory Probe ===")
+        lines.append(String(format: "Timestamp: %.3f | mode=0x%02X bank=%u", Date().timeIntervalSince1970, mode, bank))
+        lines.append(String(format: "svcQueryMemory(0x1FF50000): rc=0x%08X state=0x%X perm=0x%X", UInt32(bitPattern: q5Rc), q5State, q5Perm))
+        lines.append(String(format: "svcQueryMemory(0x1FF70000): rc=0x%08X state=0x%X perm=0x%X", UInt32(bitPattern: q7Rc), q7State, q7Perm))
+        lines.append("Changed 256B blocks in 10ms: \(changedBlocks)")
+        if !changedOffsets.isEmpty {
+            lines.append("Changed offsets: " + changedOffsets.map { String(format: "0x%04X", $0) }.joined(separator: ", "))
+        }
+        lines.append("Ticking even/odd u16 counters (\(counters.count)):")
+        for c in counters {
+            lines.append(String(format: "  +0x%04X: bank5=%u bank7=%u", c.offset, c.v5, c.v7))
+        }
+        let sampleCount = sliceData.count / 2
+        var minS: Int16 = 0
+        var maxS: Int16 = 0
+        var sumSq: Double = 0
+        var nonZero = 0
+        for i in 0..<sampleCount {
+            let lo = UInt16(sliceData[i * 2])
+            let hi = UInt16(sliceData[i * 2 + 1])
+            let s = Int16(bitPattern: lo | (hi << 8))
+            if s != 0 { nonZero += 1 }
+            if s < minS { minS = s }
+            if s > maxS { maxS = s }
+            sumSq += Double(s) * Double(s)
+        }
+        let rms = sampleCount > 0 ? sqrt(sumSq / Double(sampleCount)) : 0
+        lines.append(String(format: "Slice @ 0x%04X (%d B): nonZero=%d/%d peak=[%d..%d] rms=%.1f",
+                            sliceOffset, sliceData.count, nonZero, sampleCount, minS, maxS, rms))
+        let hexPreview = sliceData.prefix(64).map { String(format: "%02X", $0) }.joined(separator: " ")
+        lines.append("Hex[0..63]: \(hexPreview)")
+        return lines.joined(separator: "\n") + "\n"
+    }
 }
 
 public enum Hz26Codec {
@@ -648,6 +719,57 @@ public enum Hz26Codec {
 
     /// Parse one Hz26 UDP datagram, verify CRC16, and blit decoded 16x16 tiles directly
     /// into the native column-major RGB565 backing buffer (`topBuf` or `botBuf`).
+    public static func parseDspProbeReply(_ data: Data) -> HzDspProbeReport? {
+        guard data.count >= 124 else { return nil }
+        return data.withUnsafeBytes { raw in
+            guard let b = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
+            func u16(_ o: Int) -> UInt16 { UInt16(b[o]) | (UInt16(b[o + 1]) << 8) }
+            func u32(_ o: Int) -> UInt32 {
+                UInt32(b[o]) | (UInt32(b[o + 1]) << 8) | (UInt32(b[o + 2]) << 16) | (UInt32(b[o + 3]) << 24)
+            }
+            guard u16(0) == HzConstants.dspProbeMagic else { return nil }
+            let mode = b[2]
+            let bank = b[3]
+            let q5Rc = Int32(bitPattern: u32(4))
+            let q5State = u32(8)
+            let q5Perm = u32(12)
+            let q7Rc = Int32(bitPattern: u32(16))
+            let q7State = u32(20)
+            let q7Perm = u32(24)
+            let changedBlocks = u16(28)
+            let candCount = min(12, Int(u16(30)))
+
+            var changedOffsets: [UInt16] = []
+            for wordIdx in 0..<4 {
+                let word = u32(32 + wordIdx * 4)
+                for bit in 0..<32 where (word & (1 << bit)) != 0 {
+                    changedOffsets.append(UInt16((wordIdx * 32 + bit) * 256))
+                }
+            }
+            var counters: [HzDspProbeReport.CounterCandidate] = []
+            for i in 0..<candCount {
+                counters.append(.init(
+                    offset: u16(48 + i * 2),
+                    v5: u16(72 + i * 2),
+                    v7: u16(96 + i * 2)
+                ))
+            }
+            let sliceOff = u16(120)
+            let sliceLen = min(Int(u16(122)), data.count - 124)
+            let sliceData = sliceLen > 0 ? data.subdata(in: 124..<(124 + sliceLen)) : Data()
+            return HzDspProbeReport(
+                mode: mode, bank: bank,
+                q5Rc: q5Rc, q5State: q5State, q5Perm: q5Perm,
+                q7Rc: q7Rc, q7State: q7State, q7Perm: q7Perm,
+                changedBlocks: changedBlocks,
+                changedOffsets: changedOffsets,
+                counters: counters,
+                sliceOffset: sliceOff,
+                sliceData: sliceData
+            )
+        }
+    }
+
     public static func applyUdpPacket(
         _ packet: Data,
         topBuf: inout [UInt16],

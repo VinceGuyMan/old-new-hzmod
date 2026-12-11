@@ -86,6 +86,8 @@ typedef enum {
 #define HZ26_CTRL_CMD_STOP      0x02
 #define HZ26_CTRL_CMD_KEYFRAME  0x03 // request immediate full refresh
 #define HZ26_CTRL_CMD_PING      0x04
+#define HZ26_CTRL_CMD_PROBE_DSP 0x05 // screen_mask=mode (0xFF summary, 0..63 slice), quality_mode=bank (0/1)
+#define HZ26_DSP_PROBE_MAGIC    0x3641 // "A6" little-endian
 
 #define HZ26_BOT_DIV_SMART      0xFF // Only send Bottom when dirty tiles change (crisp full-res, 0 B/s idle!)
 
@@ -155,12 +157,34 @@ typedef struct __attribute__((packed)) {
     uint8_t  chunk_kb;      // low nibble: datagram KiB, high nibble: selected Hz26TopSampler
 } Hz26TelemetryExt;
 
+typedef struct __attribute__((packed)) {
+    uint16_t magic;            // HZ26_DSP_PROBE_MAGIC (0x3641)
+    uint8_t  mode;             // 0xFF = summary, 0..63 = 512B slice index
+    uint8_t  bank;             // 0 = 0x1FF50000, 1 = 0x1FF70000
+    int32_t  q5_rc;
+    uint32_t q5_state;
+    uint32_t q5_perm;
+    int32_t  q7_rc;
+    uint32_t q7_state;
+    uint32_t q7_perm;
+    uint16_t changed_blocks;   // count of 256B blocks in bank0 that changed across ~10ms
+    uint16_t cand_count;       // ticking even/odd u16 counter offsets found (up to 12)
+    uint32_t changed_mask[4];  // 128-bit mask of changed 256B blocks in 0x1FF50000
+    uint16_t cand_off[12];
+    uint16_t cand_v5[12];
+    uint16_t cand_v7[12];
+    uint16_t slice_off;
+    uint16_t slice_len;
+    uint8_t  slice_data[512];
+} Hz26DspProbeReply;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(Hz26ControlPacket) == 12, "Hz26ControlPacket must be 12 bytes");
 _Static_assert(sizeof(Hz26UdpHeader)     == 16, "Hz26UdpHeader must be 16 bytes");
 _Static_assert(sizeof(Hz26TileHeader)    == 4,  "Hz26TileHeader must be 4 bytes");
 _Static_assert(sizeof(Hz26Telemetry)     == 16, "Hz26Telemetry must be 16 bytes");
 _Static_assert(sizeof(Hz26TelemetryExt)  == 16, "Hz26TelemetryExt must be 16 bytes");
+_Static_assert(sizeof(Hz26DspProbeReply) == 636, "Hz26DspProbeReply must be 636 bytes");
 #endif
 
 // Codec & conversion API (implemented in codec_tile.c + armv6_simd.S)

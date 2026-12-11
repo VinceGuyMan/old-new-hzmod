@@ -54,6 +54,7 @@ AccessControlInfo:
    - CategoryHomeMenu
 
   IORegisterMapping:
+   - 1ff00000-1ff7ffff
    - 1ef00000-1ef00fff
    - 1ec46000-1ec46fff
   MemoryMapping:

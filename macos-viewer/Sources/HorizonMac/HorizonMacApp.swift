@@ -337,6 +337,21 @@ struct MainView: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+
+                    Button("Probe 3DS DSP") {
+                        controller.probe3dsDsp()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!controller.isConnected || controller.protocolMode != .hz2026UDP)
+                    .help("Read-only check of 3DS DSP shared memory (0x1FF50000 / 0x1FF70000) without touching game sound")
+
+                    if !controller.dspProbeStatus.isEmpty {
+                        Text(controller.dspProbeStatus)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.cyan)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
 
                 PanelCard(title: "Mac GPU Boost") {

@@ -132,7 +132,7 @@ def main():
     args = ap.parse_args()
 
     items = [
-        ("1. Base Sysmodule (v15 — 30+ FPS Gameplay & Clean FIRM Exit)", "b-sys", "", "HzMod2026.cia", "TitleID 000401300CF02602 · 30+ FPS Motion Tuning, Stationary Text Clarity, Clean TWL LED Off & Zero-Hold CDMA"),
+        ("1. Base Sysmodule (DSP Audio Probe — research/wireless-audio)", "b-sys", "", "HzMod2026.cia", "TitleID 000401300CF02602 · Read-Only DSP Shared-Memory Probe (0x1FF50000 / 0x1FF70000) + Zero-Hold CDMA"),
         ("2. Unified Launcher (64 MB + HIMEM 80 MB)", "b-sys", "", "HzLoad2026.cia", "Launch HOME/MGS3D (64 MB) OR APT-chainload to 80 MB HIMEM from one app"),
         ("3. Direct HIMEM Backup (80 MB)", "b-hi", "himem", "HzLoad2026_HIMEM.cia", "Direct 80 MB HIMEM shortcut (Pokémon Sun/Moon/USUM, Smash)"),
     ]

@@ -337,6 +337,7 @@ public final class HzStreamController: ObservableObject {
     @Published public var isConnected: Bool = false
     @Published public var isBenchmarking: Bool = false
     @Published public var benchmarkStatus: String = ""
+    @Published public var dspProbeStatus: String = ""
     @Published public var stats = HzLiveStats()
 
     public var includeBottomScreen: Bool { bottomOnlyFocus || bottomMode.isEnabled }
@@ -434,6 +435,19 @@ public final class HzStreamController: ObservableObject {
     public func requestKeyframe() {
         guard isConnected, protocolMode == .hz2026UDP else { return }
         sendUdpControl(Hz26Codec.makeControlPacket(cmd: .keyframe))
+    }
+
+    public func probe3dsDsp() {
+        guard isConnected, protocolMode == .hz2026UDP else { return }
+        dspProbeStatus = "Probing 0x1FF50000 / 0x1FF70000…"
+        let pkt = Hz26Codec.makeControlPacket(
+            cmd: .probeDsp,
+            udpPort: boundLocalPort,
+            screenMask: 0xFF,
+            qualityMode: .autoAdaptive
+        )
+        sendUdpControl(pkt)
+        sendTcpControlOnce(host: hostIP.trimmingCharacters(in: .whitespacesAndNewlines), pkt: pkt)
     }
 
     public func runAutoTune(quick: Bool = false, allowCore0: Bool = false) {
@@ -703,6 +717,18 @@ public final class HzStreamController: ObservableObject {
                 if n <= 0 { break }
                 let data = Data(bytes: self.udpRecvBuf, count: n)
                 self.bytesWindow += n
+                if n >= 124 &&
+                   self.udpRecvBuf[0] == UInt8(HzConstants.dspProbeMagic & 0xFF) &&
+                   self.udpRecvBuf[1] == UInt8(HzConstants.dspProbeMagic >> 8),
+                   let rep = Hz26Codec.parseDspProbeReply(data) {
+                    let path = "\(HzBenchmarkRunner.defaultBenchDir)/dsp_probe.txt"
+                    try? FileManager.default.createDirectory(atPath: HzBenchmarkRunner.defaultBenchDir, withIntermediateDirectories: true)
+                    try? rep.detailedText.data(using: .utf8)?.write(to: URL(fileURLWithPath: path), options: .atomic)
+                    Task { @MainActor [weak self] in
+                        self?.dspProbeStatus = rep.summaryLine
+                    }
+                    continue
+                }
                 if let parsed = self.framebuffer.applyHz26Packet(data) {
                     if let prev = self.lastSeq {
                         let gap = Int(parsed.seqGlobal &- prev) - 1
