@@ -205,7 +205,7 @@ public final class HzAudioMonitor: NSObject, ObservableObject, @unchecked Sendab
     @Published public var volume: Float = 0.85 {
         didSet { syncRenderParameters() }
     }
-    @Published public var lipSyncDelayMs: Double = 65.0 {
+    @Published public var lipSyncDelayMs: Double = 80.0 {
         didSet { syncRenderParameters() }
     }
     @Published public private(set) var inputLevel: Float = 0.0
@@ -227,7 +227,7 @@ public final class HzAudioMonitor: NSObject, ObservableObject, @unchecked Sendab
 
     private struct RenderState: Sendable {
         var gain: Float = 0.85
-        var delayFrames: Int = 3120
+        var delayFrames: Int = 3840
         var sampleRateHz: Double = 48_000.0
         var wirelessPacketSeen: Bool = false
 
@@ -464,7 +464,7 @@ public final class HzAudioMonitor: NSObject, ObservableObject, @unchecked Sendab
         default: Double(audio.sampleRate)
         }
 
-        let prep = renderState.withLock { st -> (outRate: Double, targetDelay: Int, firstPkt: Bool, shouldUpdateStatus: Bool, prev2: (Float, Float), prev1: (Float, Float), prev0: (Float, Float), startPos: Double, seqDrops: Int, gapMs: Double, debugDump: (pcm: [Int16], rate: Int, logs: [String])?) in
+        let prep = renderState.withLock { st -> (outRate: Double, targetDelay: Int, firstPkt: Bool, shouldUpdateStatus: Bool, prev2: (Float, Float), prev1: (Float, Float), prev0: (Float, Float), startPos: Double, seqDrops: Int, gapMs: Double, isDiscontinuity: Bool, debugDump: (pcm: [Int16], rate: Int, logs: [String])?) in
             let first = !st.wirelessPacketSeen
             if first { st.wirelessPacketSeen = true }
 
@@ -490,7 +490,8 @@ public final class HzAudioMonitor: NSObject, ObservableObject, @unchecked Sendab
 
             let outRate = st.sampleRateHz > 8000 ? st.sampleRateHz : 48_000.0
             let scale: Float = 1.0 / 32768.0
-            if !st.hasHistory || !continuousSeq {
+            let isDiscontinuity = !st.hasHistory || !continuousSeq
+            if isDiscontinuity {
                 let s0L = Float(audio.stereoPCM[0]) * scale
                 let s0R = Float(audio.stereoPCM[1]) * scale
                 st.prev2L = s0L; st.prev2R = s0R
@@ -545,6 +546,7 @@ public final class HzAudioMonitor: NSObject, ObservableObject, @unchecked Sendab
                 st.phase,
                 st.seqDrops,
                 gapMs,
+                isDiscontinuity,
                 debugDump
             )
         }
@@ -620,6 +622,14 @@ public final class HzAudioMonitor: NSObject, ObservableObject, @unchecked Sendab
 
         let outFrames = outPCM.count / 2
         if outFrames > 0 {
+            if prep.isDiscontinuity {
+                let fadeFrames = min(48, outFrames)
+                for i in 0..<fadeFrames {
+                    let g = Float(i) / Float(fadeFrames)
+                    outPCM[i * 2] *= g
+                    outPCM[i * 2 + 1] *= g
+                }
+            }
             outPCM.withUnsafeBufferPointer { ptr in
                 if let base = ptr.baseAddress {
                     ringBuffer.write(interleavedStereo: base, frames: outFrames)
