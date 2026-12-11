@@ -551,6 +551,59 @@ public final class HzStreamController: ObservableObject {
         if changed {
             adaptiveDetail = HzAdaptiveDetail()
             adaptiveDetailLevel = enabled ? adaptiveDetail.level : nil
+            appendAdaptiveLog(
+                event: enabled ? "start" : "stop",
+                previous: nil,
+                next: adaptiveDetailLevel,
+                sample: nil
+            )
+        }
+    }
+
+    private func adaptiveLevelTag(_ level: HzAdaptiveDetail.Level?) -> String {
+        switch level {
+        case .performance: return "frame_rate"
+        case .balanced: return "balanced"
+        case .quality: return "image_detail"
+        case nil: return "off"
+        }
+    }
+
+    private func appendAdaptiveLog(
+        event: String,
+        previous: HzAdaptiveDetail.Level?,
+        next: HzAdaptiveDetail.Level?,
+        sample: HzAdaptiveDetail.Sample?
+    ) {
+        let dir = HzBenchmarkRunner.defaultBenchDir
+        let csvPath = "\(dir)/adaptive_transitions.csv"
+        let fm = FileManager.default
+        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        if let attrs = try? fm.attributesOfItem(atPath: csvPath),
+           let sz = (attrs[.size] as? NSNumber)?.intValue, sz > 512 * 1024 {
+            try? fm.removeItem(atPath: csvPath)
+        }
+        if !fm.fileExists(atPath: csvPath) {
+            let hdr = "ts,event,prev_level,level,fps,p95_gap_ms,max_gap_ms,dirty_pct,refine_budget\n"
+            try? hdr.data(using: .utf8)?.write(to: URL(fileURLWithPath: csvPath), options: .atomic)
+        }
+        let fpsStr = sample.map { String(format: "%.1f", $0.fps) } ?? ""
+        let p95Str = sample.map { String(format: "%.1f", $0.p95GapMs) } ?? ""
+        let maxStr = sample.map { String(format: "%.1f", $0.maxGapMs) } ?? ""
+        let dirtyStr = sample.map { String(format: "%.1f", $0.dirtyPercent) } ?? ""
+        let row = String(
+            format: "%.3f,%@,%@,%@,%@,%@,%@,%@,%d\n",
+            Date().timeIntervalSince1970,
+            event,
+            adaptiveLevelTag(previous),
+            adaptiveLevelTag(next),
+            fpsStr, p95Str, maxStr, dirtyStr,
+            Int(refinementBudget)
+        )
+        if let fh = FileHandle(forWritingAtPath: csvPath), let rowData = row.data(using: .utf8) {
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: rowData)
+            try? fh.close()
         }
     }
 
@@ -558,8 +611,16 @@ public final class HzStreamController: ObservableObject {
         guard let previous = adaptiveDetailLevel,
               adaptiveMeasurement.withLock({ $0.enabled && $0.generation == generation }) else { return }
         let next = adaptiveDetail.observe(sample)
+        if next != previous {
+            adaptiveDetailLevel = next
+        }
+        appendAdaptiveLog(
+            event: (next != previous) ? "transition" : "window",
+            previous: previous,
+            next: next,
+            sample: sample
+        )
         guard next != previous else { return }
-        adaptiveDetailLevel = next
         transmitStreamSettings()
     }
 
