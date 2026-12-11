@@ -719,6 +719,15 @@ static void calibrate_dsp_step(
     uint16_t                *prev_cal_ctr,
     uint8_t                 *cal_frames
 ) {
+    // Hardware-verified fixed DSP final-mix offset (HOME, Mario, MGS3D menu captures).
+    // Seam search proved unreliable on quiet content (locked 0x0A78 on MGS3D menu), so pin it.
+    if (1) {
+        (void)cur_buf; (void)cur_w; (void)cur_ctr; (void)consecutive;
+        (void)have_prev_win; (void)prev_cal_ctr; (void)cal_frames;
+        s_aud_out_off = 0x0A80u;
+        s_aud_off_locked = 1;
+        return;
+    }
     const volatile int16_t *cur_win = (const volatile int16_t *)(cur_buf + AUD_CAL_BASE);
     if (!*have_prev_win) {
         for (uint32_t i = 0; i < 576u; i++) s_aud_prev_win[i] = cur_win[i];
