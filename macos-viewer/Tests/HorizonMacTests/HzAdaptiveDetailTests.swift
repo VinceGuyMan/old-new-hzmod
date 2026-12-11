@@ -22,7 +22,7 @@ final class HzAdaptiveDetailTests: XCTestCase {
     func testPressureTracksFPSAndBothGapMetrics() {
         let pressureSamples = [
             HzAdaptiveDetail.Sample(fps: 28, p95GapMs: 44, dirtyPercent: 8, maxGapMs: 54),
-            HzAdaptiveDetail.Sample(fps: 34, p95GapMs: 46, dirtyPercent: 8, maxGapMs: 62),
+            HzAdaptiveDetail.Sample(fps: 34, p95GapMs: 56, dirtyPercent: 8, maxGapMs: 62),
             HzAdaptiveDetail.Sample(fps: 34, p95GapMs: 36, dirtyPercent: 8, maxGapMs: 106),
         ]
 
@@ -92,5 +92,15 @@ final class HzAdaptiveDetailTests: XCTestCase {
         ]
         for sample in invalidSamples { XCTAssertEqual(policy.observe(sample), .balanced) }
         XCTAssertEqual(policy.observe(calm), .quality)
+    }
+
+    func testHealthyAudioFramingRecoversWithP95Gap44() {
+        var policy = HzAdaptiveDetail()
+        XCTAssertEqual(policy.observe(seriousPressure), .performance)
+        let healthyAudio = HzAdaptiveDetail.Sample(fps: 38, p95GapMs: 44, dirtyPercent: 1, maxGapMs: 55)
+        for _ in 0..<4 { XCTAssertEqual(policy.observe(healthyAudio), .performance) }
+        XCTAssertEqual(policy.observe(healthyAudio), .balanced)
+        for _ in 0..<5 { XCTAssertEqual(policy.observe(healthyAudio), .balanced) }
+        XCTAssertEqual(policy.observe(healthyAudio), .quality)
     }
 }

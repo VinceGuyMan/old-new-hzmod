@@ -37,7 +37,7 @@ public struct HzAdaptiveDetail: Sendable {
 
         // Respond to persistent pressure near 30 FPS or to a clearly degraded window.
         let stalled = sample.maxGapMs > 105
-        let underPressure = sample.fps < 29 || sample.p95GapMs > 45 || stalled
+        let underPressure = sample.fps < 29 || sample.p95GapMs > 55 || stalled
         pressureWindows = underPressure ? pressureWindows + 1 : 0
         if sample.fps < 23 || sample.p95GapMs > 80 || pressureWindows >= 2 {
             return transition(to: .performance)
@@ -46,7 +46,7 @@ public struct HzAdaptiveDetail: Sendable {
         // An isolated stall can pause recovery when the rest of the window is healthy.
         if level != .quality {
             let dirtyLimit = level == .performance ? 35.0 : 8.0
-            if sample.fps < 32 || sample.p95GapMs > 38 || sample.dirtyPercent > dirtyLimit {
+            if sample.fps < 32 || sample.p95GapMs > 50 || sample.dirtyPercent > dirtyLimit {
                 headroomWindows = 0
             } else if !stalled {
                 headroomWindows += 1

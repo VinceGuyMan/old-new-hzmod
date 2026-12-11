@@ -86,8 +86,8 @@ static uint32_t s_refine_cursor[2] = {0, 0};
 static uint16_t s_last_ref_tiles   = 0;
 
 // 30 fps quality governor (Auto Smart, top screen): spends spare frame time on detail.
-//   tier 0 = Half-BTC when moving (fastest), 1 = Half-BC1 4-color blocks, 2 = + full-res BC1 on text/HUD tiles
-static uint8_t  s_gov_tier    = 0;
+//   tier 0 = Half-BTC/BC1 fast motion, tier 1 = full-res 400x240 BC1/BTC up to 26% dirty, tier 2 = 1:1 QOI idle + text/HUD
+static uint8_t  s_gov_tier    = 1;
 static uint8_t  s_gov_up      = 0;
 static uint8_t  s_gov_hold    = 0;
 static uint32_t s_gov_busy_us = 0;
@@ -856,6 +856,7 @@ static void audio_tap_entry(void *arg) {
         const volatile uint16_t *cur_w     = newest_is_7 ? w7 : w5;
         const volatile uint16_t *older_w   = newest_is_7 ? w5 : w7;
 
+        s64 poll_sleep_ns = 1200000LL;
         if (!have_ctr) {
             have_ctr = 1;
             last_ctr = cur_ctr;
@@ -868,6 +869,7 @@ static void audio_tap_entry(void *arg) {
                 calibrate_dsp_step(cur_buf, cur_w, cur_ctr, 0, &have_prev_win, &prev_cal_ctr, &cal_frames);
             }
             encode_dsp_frame(cur_buf, cur_w, cur_ctr, &pkt_seq, &pkt_pos, &need_ima_reset, &ima_l, &ima_r);
+            poll_sleep_ns = 3800000LL;
         } else {
             int16_t d = (int16_t)(cur_ctr - last_ctr);
             if (d == 0) {
@@ -889,6 +891,7 @@ static void audio_tap_entry(void *arg) {
                     calibrate_dsp_step(cur_buf, cur_w, cur_ctr, 1, &have_prev_win, &prev_cal_ctr, &cal_frames);
                 }
                 encode_dsp_frame(cur_buf, cur_w, cur_ctr, &pkt_seq, &pkt_pos, &need_ima_reset, &ima_l, &ima_r);
+                poll_sleep_ns = 3800000LL;
             } else if (d == 2) {
                 stale_polls = 0;
                 int ok_older = 0;
@@ -906,6 +909,7 @@ static void audio_tap_entry(void *arg) {
                 }
                 last_ctr = cur_ctr;
                 encode_dsp_frame(cur_buf, cur_w, cur_ctr, &pkt_seq, &pkt_pos, &need_ima_reset, &ima_l, &ima_r);
+                poll_sleep_ns = 3800000LL;
             } else if (d > 2 || d < -4) {
                 stale_polls = 0;
                 pkt_pos = 0;
@@ -918,10 +922,11 @@ static void audio_tap_entry(void *arg) {
                 s_aud_tap_drops = (uint16_t)(s_aud_tap_drops + (d > 2 ? (uint16_t)(d - 1) : 1u));
                 last_ctr = cur_ctr;
                 encode_dsp_frame(cur_buf, cur_w, cur_ctr, &pkt_seq, &pkt_pos, &need_ima_reset, &ima_l, &ima_r);
+                poll_sleep_ns = 3800000LL;
             }
         }
 
-        svcSleepThread(1500000LL); // ~1.5 ms poll against 4.888 ms alternating DSP banks
+        svcSleepThread(poll_sleep_ns); // Phase-synced: 3.8ms after DSP tick (~220 wakeups/s), 1.2ms on short retry
     }
     svcExitThread();
 }
@@ -1144,16 +1149,21 @@ static int capture_and_stream_screen(
         } else if (qmode == 3) {
             encode_mode = 7; // Max-FPS 3D (Anti-aliased 2x2 + Half-BTC <= 25 B/tile)
         } else {
-            // Auto Smart (30+ FPS gameplay tuning):
-            //   Active motion (dp >= 16%): Half-BTC (7); low motion (< 16%): Half-BC1 (6).
-            //   Still tiles refine progressively (Half -> BC1 -> Lossless QOI-565) with zero dirty-frame stall!
-            encode_mode = (dp_top >= 16u) ? 7 : 6;
+            // Auto Smart full-res 400x240 adaptive ladder backed by Core-1 30 fps governor:
+            //   tier 2 & <= 4% dirty  -> 0 (Lossless QOI-565 1:1)
+            //   tier>=1 & <= 12%      -> 3 (Full-Res BC1-4x4)
+            //   tier>=1 & <= 26%      -> 5 (Full-Res Smart BTC3-4x4 / BTC8-8x8)
+            //   tier>=1 & < 45%       -> 6 (Half-BC1 4-color)
+            //   heavy / tier 0        -> 7 (Half-BTC)
+            if (s_gov_tier >= 2u && dp_top <= 4u)       encode_mode = 0;
+            else if (s_gov_tier >= 1u && dp_top <= 12u) encode_mode = 3;
+            else if (s_gov_tier >= 1u && dp_top <= 26u) encode_mode = 5;
+            else if (s_gov_tier >= 1u && dp_top < 45u)  encode_mode = 6;
+            else                                        encode_mode = 7;
         }
     }
-    // Governor: with spare frame time, moving tiles keep 4-color Half-BC1 instead of 2-color Half-BTC
     int gov_tier = (!is_bot && qmode == 0 && dp_top < 45u) ? (int)s_gov_tier : 0;
-    if (gov_tier >= 1 && encode_mode == 7) encode_mode = 6;
-    uint16_t gov_full_rem = (gov_tier >= 2) ? 12u : 0u;
+    uint16_t gov_full_rem = (gov_tier >= 2 && encode_mode >= 6) ? 12u : 0u;
 
     int active_motion   = (!is_bot) ? (dp_top >= 18u) : (dp_bot >= 15u);
     int heavy_motion    = (!is_bot) && (dp_top >= 45u);
@@ -1331,7 +1341,7 @@ static int capture_and_stream_screen(
                 int tile_mode = encode_mode;
                 if (dirty_mask[ty]) {
                     dirty_total++;
-                    if (gov_tier >= 2 && !force_all) {
+                    if (gov_tier >= 2 && encode_mode >= 6 && !force_all) {
                         uint8_t is_txt = (uint8_t)hz26_detect_text_half_tile(s_strip_rgb565 + ty * 8u, HZ26_SCREEN_H / 2u);
                         s_tile_text[screen][tidx] = is_txt;
                         if (is_txt && gov_full_rem) { gov_full_rem--; tile_mode = 3; }
@@ -1443,11 +1453,11 @@ static int capture_and_stream_screen(
         uint32_t busy = ticks_to_us(tot_dma + tot_scan + tot_enc) + s_last_net_us[0];
         s_gov_busy_us = s_gov_busy_us ? ((s_gov_busy_us * 3u + busy) >> 2) : busy;
         if (s_gov_hold) s_gov_hold--;
-        if (s_gov_busy_us > 27000u || s_last_eagain[0] > 0u) {
-            if (s_gov_tier) { s_gov_tier--; s_gov_hold = 60u; s_gov_busy_us = 0; }
+        if (s_gov_busy_us > 30000u || s_last_eagain[0] > 0u) {
+            if (s_gov_tier) { s_gov_tier--; s_gov_hold = 30u; s_gov_busy_us = 0; }
             s_gov_up = 0;
-        } else if (s_gov_busy_us < 20000u && !s_gov_hold) {
-            if (++s_gov_up >= 12u && s_gov_tier < 2u) { s_gov_tier++; s_gov_up = 0; s_gov_busy_us = 0; }
+        } else if (s_gov_busy_us < 23000u && !s_gov_hold) {
+            if (++s_gov_up >= 10u && s_gov_tier < 2u) { s_gov_tier++; s_gov_up = 0; s_gov_busy_us = 0; }
         } else {
             s_gov_up = 0;
         }
