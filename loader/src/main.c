@@ -86,17 +86,18 @@ static void fb_rect(u8 *fb, int sw, int x, int y, int w, int h, u8 r, u8 g, u8 b
 static void fb_card(u8 *fb, int sw, int x, int y, int w, int h,
                     u8 bg_r, u8 bg_g, u8 bg_b,
                     u8 ac_r, u8 ac_g, u8 ac_b) {
-    // Subtle 2px drop shadow
-    fb_rect(fb, sw, x + 2, y + 2, w, h, 3, 6, 18);
-    // Card fill
-    fb_rect(fb, sw, x, y, w, h, bg_r, bg_g, bg_b);
-    // Top & bottom subtle rim
-    fb_rect(fb, sw, x, y, w, 1, (u8)(bg_r + 22), (u8)(bg_g + 26), (u8)(bg_b + 36));
-    fb_rect(fb, sw, x, y + h - 1, w, 1, (u8)(bg_r / 2), (u8)(bg_g / 2), (u8)(bg_b / 2));
-    // Left accent bar
-    fb_rect(fb, sw, x, y, 4, h, ac_r, ac_g, ac_b);
-    // Right subtle border
-    fb_rect(fb, sw, x + w - 1, y, 1, h, (u8)(bg_r + 16), (u8)(bg_g + 20), (u8)(bg_b + 28));
+    // Soft 2px drop shadow (clipped corners)
+    fb_rect(fb, sw, x + 2, y + 3, w, h - 1, 3, 6, 18);
+    // Main card body with 1px beveled top/bottom rows
+    fb_rect(fb, sw, x + 1, y, w - 2, 1, (u8)(bg_r + 28), (u8)(bg_g + 32), (u8)(bg_b + 42));
+    fb_rect(fb, sw, x, y + 1, w, h - 2, bg_r, bg_g, bg_b);
+    fb_rect(fb, sw, x + 1, y + h - 1, w - 2, 1, (u8)(bg_r / 2), (u8)(bg_g / 2), (u8)(bg_b / 2));
+    // Crisp top inner sheen + right rim
+    fb_rect(fb, sw, x + 4, y + 1, w - 5, 1, (u8)(bg_r + 12), (u8)(bg_g + 16), (u8)(bg_b + 24));
+    fb_rect(fb, sw, x + w - 1, y + 1, 1, h - 2, (u8)(bg_r + 18), (u8)(bg_g + 22), (u8)(bg_b + 30));
+    // Left glowing accent strip + inner specular edge
+    fb_rect(fb, sw, x, y + 1, 4, h - 2, ac_r, ac_g, ac_b);
+    fb_rect(fb, sw, x + 4, y + 1, 1, h - 2, (u8)(ac_r / 2), (u8)(ac_g / 2), (u8)(ac_b / 2));
 }
 
 static void fb_char(u8 *fb, int sw, int x, int y, char ch, u8 r, u8 g, u8 b) {
@@ -155,16 +156,24 @@ static void fb_wave(u8 *fb, int sw, int x0, int y_mid, int w, int phase, u8 r, u
     }
 }
 
+static void draw_header_wave_box(u8 *fb, int himem, int phase) {
+    if (himem) {
+        fb_rect(fb, 400, 296, 6, 92, 24, 96, 68, 28);
+        fb_rect(fb, 400, 297, 7, 90, 22, 18, 12, 8);
+        fb_rect(fb, 400, 298, 18, 88, 1, 64, 44, 18);
+        fb_wave(fb, 400, 299, 18, 86, phase, 255, 212, 96);
+    } else {
+        fb_rect(fb, 400, 296, 6, 92, 24, 46, 102, 198);
+        fb_rect(fb, 400, 297, 7, 90, 22, 7, 15, 36);
+        fb_rect(fb, 400, 298, 18, 88, 1, 22, 54, 112);
+        fb_wave(fb, 400, 299, 18, 86, phase, 122, 248, 168);
+    }
+}
+
 static void animate_header_wave(int himem, int phase) {
     u8 *fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
     if (!fb) return;
-    if (himem) {
-        fb_rect(fb, 400, 298, 7, 92, 22, 38, 26, 12);
-        fb_wave(fb, 400, 300, 18, 86, phase, 255, 212, 96);
-    } else {
-        fb_rect(fb, 400, 298, 7, 92, 22, 12, 34, 98);
-        fb_wave(fb, 400, 300, 18, 86, phase, 122, 248, 168);
-    }
+    draw_header_wave_box(fb, himem, phase);
 }
 
 static volatile int s_needs_redraw = 1;
@@ -177,38 +186,61 @@ static void loader_apt_hook(APT_HookType hook, void *param) {
     }
 }
 
+static void draw_brand_title(u8 *fb, int sw, int x, int y, int himem) {
+    fb_text(fb, sw, x, y, "OLD ", 245, 250, 255);
+    if (himem) {
+        fb_text(fb, sw, x + 32, y, "\"NEW\"", 255, 212, 96);
+    } else {
+        fb_text(fb, sw, x + 32, y, "\"NEW\"", 122, 248, 168);
+    }
+    fb_text(fb, sw, x + 72, y, " HZMOD", 245, 250, 255);
+}
+
 static void render_bottom_backdrop(int himem) {
     u8 *fb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
     if (!fb) return;
 
     fb_backdrop(fb, 320, himem);
 
-    // Subtle decorative 6-tile Old "New" HzMod emblem in top-right of bottom screen
+    // Framed 6-tile DS emblem in top-right of bottom screen
     u8 tr = himem ? 255 : 118;
     u8 tg = himem ? 204 : 246;
     u8 tb = himem ? 92  : 164;
+    fb_rect(fb, 320, 224, 9, 82, 41, 38, 76, 148);
+    fb_rect(fb, 320, 225, 10, 80, 39, 8, 16, 38);
     for (int row = 0; row < 2; row++) {
         for (int col = 0; col < 3; col++) {
-            fb_rect(fb, 320, 232 + col * 24, 14 + row * 18, 20, 14, tr, tg, tb);
+            int tx = 231 + col * 24;
+            int ty = 14 + row * 17;
+            fb_rect(fb, 320, tx, ty, 20, 14, tr, tg, tb);
+            fb_rect(fb, 320, tx, ty, 20, 2, 220, 255, 240);
         }
     }
 
-    // Left title + LED Status Key card
-    fb_text(fb, 320, 14, 14, "OLD 'NEW' HZMOD", 245, 250, 255);
-    fb_text(fb, 320, 14, 26, himem ? "HIMEM 80 MB MODE" : "WIRELESS 3DS v2.6", tr, tg, tb);
-    fb_text(fb, 320, 14, 40, "UDP 6465 + Wi-Fi Audio", 150, 178, 218);
+    // Top-left title & protocol subtitle
+    draw_brand_title(fb, 320, 14, 12, himem);
+    fb_text(fb, 320, 14, 25, himem ? "HIMEM 80 MB MODE" : "WIRELESS 3DS v2.7", tr, tg, tb);
+    fb_text(fb, 320, 14, 38, "UDP 6465 | Stereo Audio", 148, 182, 228);
 
-    // LED Status Key
-    fb_card(fb, 320, 12, 58, 296, 56, 12, 20, 48, 42, 128, 255);
-    fb_text(fb, 320, 22, 64, "NOTIFICATION LED KEY", 170, 202, 245);
-    fb_rect(fb, 320, 22, 79, 8, 8, 60, 245, 140);
-    fb_text(fb, 320, 36, 79, "GREEN  Ready / Idle", 220, 236, 248);
-    fb_rect(fb, 320, 174, 79, 8, 8, 40, 140, 255);
-    fb_text(fb, 320, 188, 79, "BLUE   Stream/HI", 220, 236, 248);
-    fb_rect(fb, 320, 22, 95, 8, 8, 255, 160, 40);
-    fb_text(fb, 320, 36, 95, "AMBER  Reboot/Audio", 220, 236, 248);
-    fb_rect(fb, 320, 174, 95, 8, 8, 255, 72, 72);
-    fb_text(fb, 320, 188, 95, "RED    Error", 220, 236, 248);
+    // Accurate, wide-spaced Notification LED Key matching sysmodule MCU colors
+    fb_card(fb, 320, 12, 55, 296, 60, 11, 20, 48, 48, 136, 255);
+    fb_text(fb, 320, 22, 62, "NOTIFICATION LED STATUS", 172, 206, 248);
+    fb_rect(fb, 320, 22, 73, 274, 1, 32, 60, 118);
+
+    // Column divider
+    fb_rect(fb, 320, 154, 78, 1, 30, 32, 60, 118);
+
+    // Left column (x=22..140)
+    fb_rect(fb, 320, 22, 79, 8, 8, 0, 175, 255);
+    fb_text(fb, 320, 35, 79, "TEAL  Ready", 224, 238, 252);
+    fb_rect(fb, 320, 22, 97, 8, 8, 255, 165, 36);
+    fb_text(fb, 320, 35, 97, "AMBER Wi-Fi", 224, 238, 252);
+
+    // Right column (x=166..296)
+    fb_rect(fb, 320, 166, 79, 8, 8, 60, 245, 130);
+    fb_text(fb, 320, 179, 79, "GREEN Live", 224, 238, 252);
+    fb_rect(fb, 320, 166, 97, 8, 8, 255, 76, 76);
+    fb_text(fb, 320, 179, 97, "RED   Error", 224, 238, 252);
 
     // Interactive Touch Action Buttons
     if (himem) {
@@ -221,19 +253,19 @@ static void render_bottom_backdrop(int himem) {
         fb_text(fb, 320, 24, 204, "Returns to normal 64 MB games", 210, 185, 195);
     } else {
         // 2x2 Touch Grid matching A / X / Y / B
-        fb_card(fb, 320, 12, 124, 144, 48, 14, 42, 38, 118, 246, 164);
+        fb_card(fb, 320, 12, 124, 144, 48, 13, 42, 38, 118, 246, 164);
         fb_text(fb, 320, 22, 134, "[A] START", 130, 255, 180);
-        fb_text(fb, 320, 22, 150, "Standard 64MB", 220, 238, 245);
+        fb_text(fb, 320, 22, 150, "Standard 64 MB", 220, 238, 245);
 
         fb_card(fb, 320, 164, 124, 144, 48, 46, 34, 18, 255, 190, 64);
         fb_text(fb, 320, 174, 134, "[X] HIMEM", 255, 212, 102);
-        fb_text(fb, 320, 174, 150, "80MB Reboot", 238, 228, 206);
+        fb_text(fb, 320, 174, 150, "80 MB Reboot", 238, 228, 206);
 
         fb_card(fb, 320, 12, 180, 144, 46, 32, 22, 54, 210, 145, 255);
         fb_text(fb, 320, 22, 190, "[Y] STOP", 230, 178, 255);
-        fb_text(fb, 320, 22, 206, "Kill Sysmod", 205, 198, 226);
+        fb_text(fb, 320, 22, 206, "Stop Streamer", 205, 198, 226);
 
-        fb_card(fb, 320, 164, 180, 144, 46, 22, 28, 46, 140, 175, 225);
+        fb_card(fb, 320, 164, 180, 144, 46, 20, 28, 48, 130, 172, 235);
         fb_text(fb, 320, 174, 190, "[B] EXIT", 215, 228, 245);
         fb_text(fb, 320, 174, 206, "HOME Menu", 175, 192, 215);
     }
@@ -246,25 +278,27 @@ static void render_himem_screen(void) {
     fb_backdrop(fb, 400, 1);
     fb_rect(fb, 400, 3, 3, 394, 30, 38, 26, 12);
     fb_rect(fb, 400, 3, 33, 394, 2, 248, 178, 48);
-    fb_text(fb, 400, 14, 13, "OLD 'NEW' HZMOD  -  HIMEM 80 MB", 255, 245, 220);
-    fb_wave(fb, 400, 300, 18, 86, 0, 255, 212, 96);
+    draw_brand_title(fb, 400, 14, 14, 1);
+    fb_text(fb, 400, 146, 14, "HIMEM", 140, 210, 255);
+    draw_header_wave_box(fb, 1, 0);
 
-    fb_text(fb, 400, 14, 42, "Old 3DS FIRM is now in 80 MB Extended Memory mode.", 255, 226, 140);
-    fb_text(fb, 400, 14, 56, "Notification LED = BLUE", 140, 204, 255);
+    fb_text(fb, 400, 14, 41, "MODE:", 196, 186, 172);
+    fb_text(fb, 400, 58, 41, "Extended 80 MB", 255, 212, 96);
+    fb_text(fb, 400, 294, 41, "LED: BLUE", 140, 210, 255);
 
-    fb_card(fb, 400, 12, 72, 376, 62, 24, 28, 48, 118, 246, 164);
-    fb_text(fb, 400, 22, 80,  "Launch ONLY Extended-Memory games in this mode:", 122, 248, 168);
-    fb_text(fb, 400, 26, 94,  "* Pokemon Sun / Moon / Ultra Sun / Ultra Moon", 232, 240, 250);
-    fb_text(fb, 400, 26, 106, "* Super Smash Bros. for 3DS", 232, 240, 250);
-    fb_text(fb, 400, 26, 118, "* Monster Hunter 4 Ultimate / XX / Generations", 232, 240, 250);
+    fb_card(fb, 400, 12, 56, 376, 62, 22, 26, 48, 118, 246, 164);
+    fb_text(fb, 400, 22, 64,  "Extended-Memory Games Only:", 122, 248, 168);
+    fb_text(fb, 400, 26, 78,  "* Pokemon Sun / Moon / US / UM", 232, 240, 250);
+    fb_text(fb, 400, 26, 91,  "* Super Smash Bros. for 3DS", 232, 240, 250);
+    fb_text(fb, 400, 26, 104, "* Monster Hunter 4U / XX / Gen", 232, 240, 250);
 
-    fb_text(fb, 400, 14, 143, "TIP (Pokemon Sun): Local wireless pauses Wi-Fi.", 255, 210, 90);
-    fb_text(fb, 400, 14, 155, "Use Festival Plaza -> Wi-Fi icon -> Internet.", 210, 220, 236);
+    fb_text(fb, 400, 14, 127, "TIP (Pokemon): Local wireless pauses Wi-Fi.", 255, 210, 90);
+    fb_text(fb, 400, 14, 141, "Use Festival Plaza -> Wi-Fi -> Internet.", 196, 214, 238);
 
-    fb_card(fb, 400, 12, 174, 376, 54, 16, 24, 52, 248, 178, 48);
-    fb_text(fb, 400, 22, 182, "[HOME]   Press HOME & launch your HIMEM game!", 255, 255, 255);
-    fb_text(fb, 400, 22, 196, "[SELECT] Start HzMod2026 immediately", 150, 232, 255);
-    fb_text(fb, 400, 22, 210, "[B]      Reboot back to Standard 64 MB Mode", 255, 165, 165);
+    fb_card(fb, 400, 12, 162, 376, 62, 16, 24, 52, 248, 178, 48);
+    fb_text(fb, 400, 22, 171, "[HOME]   Launch your 80 MB HIMEM game", 255, 255, 255);
+    fb_text(fb, 400, 22, 187, "[SELECT] Start HzMod Streamer now", 150, 232, 255);
+    fb_text(fb, 400, 22, 203, "[B]      Return to Standard 64 MB Mode", 255, 165, 165);
 
     render_bottom_backdrop(1);
 }
@@ -274,32 +308,38 @@ static void render_standard_menu(u32 appmemtype, int has_err, Result err_rc) {
     if (!fb) return;
 
     fb_backdrop(fb, 400, 0);
-    fb_rect(fb, 400, 3, 3, 394, 30, 12, 34, 98);
+    fb_rect(fb, 400, 3, 3, 394, 30, 11, 31, 90);
     fb_rect(fb, 400, 3, 33, 394, 2, 118, 246, 164);
-    fb_text(fb, 400, 14, 13, "OLD 'NEW' HZMOD  -  STREAM LOADER", 255, 255, 255);
-    fb_wave(fb, 400, 300, 18, 86, 0, 122, 248, 168);
+    draw_brand_title(fb, 400, 14, 14, 0);
+    fb_text(fb, 400, 144, 14, "v2.7", 120, 198, 255);
+    draw_header_wave_box(fb, 0, 0);
 
-    fb_text(fb, 400, 14, 41, "Active Memory Mode: Standard 64 MB   MEM=", 172, 196, 228);
-    fb_char(fb, 400, 346, 41, (char)('0' + (appmemtype & 7u)), 122, 248, 168);
+    fb_text(fb, 400, 14, 40, "MODE:", 156, 182, 220);
+    fb_text(fb, 400, 58, 40, "Standard 64 MB", 122, 248, 168);
+    if (appmemtype >= 2 && appmemtype <= 4) {
+        fb_text(fb, 400, 178, 40, "(HI)", 255, 204, 92);
+    }
+    fb_text(fb, 400, 210, 40, "UDP 6465 | Wi-Fi Audio", 148, 194, 245);
 
-    fb_card(fb, 400, 12, 57, 376, 44, 14, 38, 46, 118, 246, 164);
-    fb_text(fb, 400, 22, 65, "[A] Standard Mode (64 MB)  - Normal Games", 122, 248, 168);
-    fb_text(fb, 400, 30, 80, "HOME Menu, MGS3D, Zelda, Mario, Kirby, RPGs", 220, 232, 246);
+    fb_card(fb, 400, 12, 55, 376, 46, 13, 36, 46, 118, 246, 164);
+    fb_text(fb, 400, 22, 64, "[A] Standard Mode (64 MB)", 122, 248, 168);
+    fb_text(fb, 400, 26, 80, "HOME Menu, MGS3D, Zelda, Mario, RPGs", 224, 236, 248);
 
-    fb_card(fb, 400, 12, 109, 376, 52, 38, 30, 24, 255, 190, 64);
-    fb_text(fb, 400, 22, 117, "[X] Extended HIMEM Mode (80 MB) - Reboot", 255, 212, 102);
-    fb_text(fb, 400, 30, 131, "Pokemon Sun/Moon/USUM, Smash Bros, MH4U/XX", 230, 234, 244);
-    fb_text(fb, 400, 30, 144, "(Do NOT launch MGS3D or 64MB games in HIMEM!)", 255, 152, 132);
+    fb_card(fb, 400, 12, 108, 376, 54, 36, 28, 22, 255, 190, 64);
+    fb_text(fb, 400, 22, 116, "[X] Extended HIMEM (80 MB Reboot)", 255, 212, 102);
+    fb_text(fb, 400, 26, 131, "Pokemon SM/USUM, Smash Bros, MH4U/XX", 232, 236, 246);
+    fb_text(fb, 400, 26, 145, "Use Standard 64MB for normal games", 255, 168, 136);
 
-    fb_card(fb, 400, 12, 169, 376, 44, 22, 24, 48, 200, 140, 255);
-    fb_text(fb, 400, 22, 177, "[Y] Stop HzMod 2026 Sysmodule", 230, 172, 255);
-    fb_text(fb, 400, 22, 193, "[B] Exit to HOME Menu  (or tap bottom screen)", 190, 206, 228);
+    fb_card(fb, 400, 12, 169, 376, 47, 20, 24, 48, 200, 140, 255);
+    fb_text(fb, 400, 22, 176, "[Y] Stop HzMod Background Streamer", 230, 176, 255);
+    fb_text(fb, 400, 22, 190, "[B] Return to HOME Menu", 210, 224, 244);
+    fb_text(fb, 400, 26, 203, "(Or tap buttons on bottom screen)", 148, 174, 210);
 
     if (has_err) {
-        fb_card(fb, 400, 12, 216, 376, 19, 80, 20, 24, 255, 90, 90);
-        fb_text(fb, 400, 20, 222, "HIMEM reboot failed rc=", 255, 220, 220);
-        fb_hex(fb, 400, 204, 222, (u32)err_rc, 255, 255, 255);
-        fb_text(fb, 400, 292, 222, "Use HI CIA", 255, 220, 140);
+        fb_card(fb, 400, 12, 220, 376, 16, 80, 20, 24, 255, 90, 90);
+        fb_text(fb, 400, 22, 224, "HIMEM err=", 255, 220, 220);
+        fb_hex(fb, 400, 106, 224, (u32)err_rc, 255, 255, 255);
+        fb_text(fb, 400, 196, 224, "Launch HIMEM CIA directly", 255, 220, 140);
     }
 
     render_bottom_backdrop(0);
