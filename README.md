@@ -4,6 +4,14 @@ Modernized wireless video + stereo audio streaming for **Old Nintendo 3DS / 3DS 
 
 ---
 
+## Showcase
+
+| Animated 3D HOME Banner | Dual-Screen 3DS Loader (`HzLoad2026`) |
+| :---: | :---: |
+| ![Old New HzMod 3D HOME Banner Showcase](docs/media/banner_3d_showcase.gif) | ![HzLoad2026 Dual-Screen UI](docs/media/loader_dual_screen.gif) |
+
+---
+
 ## Features
 
 ### Nintendo 3DS (`HzMod2026.cia`, `HzLoad2026.cia`, `HzLoad2026_HIMEM.cia`)
@@ -72,6 +80,23 @@ ctest --test-dir build/pc-viewer --output-on-failure
 # Or build the full release bundle (CIAs + macOS .zip + SHA256SUMS.txt)
 ./tools/build_release_bundle.sh
 ```
+
+---
+
+## Hardware Benchmarks & Verification
+
+Measured live on **real Old 3DS hardware** (`268 MHz` ARM11, Wi-Fi 802.11g, `1.4K MTU` — see [BENCHMARKS.md](BENCHMARKS.md) for complete Auto-Tune matrices, `6,154` logged session samples, and wireless audio telemetry; `60 FPS` remains an aspirational target).
+
+![Old 3DS Hardware Benchmarks & Timing Breakdown](docs/media/benchmarks_chart.png)
+
+| Mode | Video-Only Peak | With 32.7 kHz Stereo Audio | Longitudinal Median (Session Log) |
+| --- | --- | --- | --- |
+| **Max-FPS 3D (`Half-BTC`)** | **36.36 FPS** (`0.00%` loss) | **28.93 FPS** (`0.00%` loss) | **24.0 FPS** (`p90: 32.0`, `n=574`) |
+| **Auto Smart (Balanced)** | **34.96 FPS** (`0.00%` loss) | **28.36 FPS** (`0.18%` loss) | **34.0 FPS** (`p90: 46.0`, `n=5,554`) |
+| **3D Sharp (`BC1 400×240`)** | **17.17 FPS** | **13.00 FPS** | `10–18 FPS` active/still gameplay |
+| **Lossless `QOI-565`** | **8–10 FPS** (still) | — | **6.0 FPS** (`max: 10.0`, `n=26`) |
+
+- **Automated Verification:** `ctest` (`1/1` C codec & protocol), `swift test` (`22/22` macOS viewer), `ctest` (`1/1` HorizonPC core tests locally & on Windows x64 / Linux x86_64 CI).
 
 ---
 

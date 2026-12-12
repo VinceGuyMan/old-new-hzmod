@@ -319,6 +319,22 @@ public final class HzStreamController: ObservableObject {
         var cadence = HzTopCadenceWindow()
     }
 
+    private struct NetRuntimeCounters: Sendable {
+        var bytesWindow: Int = 0
+        var topFramesWindow: Int = 0
+        var botFramesWindow: Int = 0
+        var lastSeq: UInt16?
+        var seqReceived: Int = 0
+        var seqMissed: Int = 0
+        var latestDirtyPct: Double = 0
+        var latestTelem = HzTelemetry()
+        var latestHimem = false
+        var latestInterlaced = false
+        var latestCodecTag = "QOI"
+        var latestGspFmt: UInt8 = 0
+        var latestBottomOnly = false
+    }
+
     @Published public var hostIP: String = UserDefaults.standard.string(forKey: "hz.lastHostIP") ?? "192.168.1.100" {
         didSet { UserDefaults.standard.set(hostIP, forKey: "hz.lastHostIP") }
     }
@@ -362,23 +378,9 @@ public final class HzStreamController: ObservableObject {
     private var sessionLogTick: Int = 0
     private var adaptiveDetail = HzAdaptiveDetail()
     private let adaptiveMeasurement = OSAllocatedUnfairLock(initialState: AdaptiveMeasurement())
+    private let netCounters = OSAllocatedUnfairLock(initialState: NetRuntimeCounters())
 
-    // Counters protected on netQueue
-    private var bytesWindow: Int = 0
-    private var topFramesWindow: Int = 0
-    private var botFramesWindow: Int = 0
-    private var lastSeq: UInt16?
-    private var seqReceived: Int = 0
-    private var seqMissed: Int = 0
-    private var latestDirtyPct: Double = 0
-    private var latestTelem = HzTelemetry()
-    private var latestHimem = false
-    private var latestInterlaced = false
-    private var latestCodecTag = "QOI"
-    private var latestGspFmt: UInt8 = 0
-    private var latestBottomOnly = false
     private var targetAddr = sockaddr_in()
-    private var udpRecvBuf = [UInt8](repeating: 0, count: 9216)
 
     public init() {}
 
@@ -467,7 +469,8 @@ public final class HzStreamController: ObservableObject {
 
         let fixedChunk: UInt8? = (packetSize.wireChunkKB == 0) ? 0 : nil
         let sampler = topSampler
-        Task.detached(priority: .userInitiated) { [weak self] in
+        weak let weakSelf = self
+        Task.detached(priority: .userInitiated) {
             let report = HzBenchmarkRunner.runAutoTune(
                 hostIP: ip,
                 port: HzConstants.defaultUdpPort,
@@ -477,13 +480,13 @@ public final class HzStreamController: ObservableObject {
                 fixedChunkKB: fixedChunk,
                 topSampler: sampler
             ) { msg in
-                Task { @MainActor [weak self] in
-                    self?.benchmarkStatus = msg
-                    self?.stats.statusText = msg
+                Task { @MainActor in
+                    weakSelf?.benchmarkStatus = msg
+                    weakSelf?.stats.statusText = msg
                 }
             }
-            await MainActor.run { [weak self] in
-                guard let self else { return }
+            await MainActor.run {
+                guard let self = weakSelf else { return }
                 self.isBenchmarking = false
                 if let w = report.winner {
                     self.qualityMode = w.config.qualityMode
@@ -556,7 +559,7 @@ public final class HzStreamController: ObservableObject {
         syncAdaptiveDetailMonitoring()
         guard isConnected, protocolMode == .hz2026UDP else { return }
         let botOnly = bottomOnlyFocus
-        netQueue.async { [weak self] in self?.latestBottomOnly = botOnly }
+        netCounters.withLock { $0.latestBottomOnly = botOnly }
         transmitStreamSettings()
     }
 
@@ -712,84 +715,94 @@ public final class HzStreamController: ObservableObject {
 
         let botOnly = bottomOnlyFocus
         let audioRef = self.audioMonitor
-        netQueue.async { [weak self] in
-            self?.latestBottomOnly = botOnly
-            self?.latestTelem = HzTelemetry()
+        let fb = self.framebuffer
+        let counters = self.netCounters
+        counters.withLock {
+            $0.latestBottomOnly = botOnly
+            $0.latestTelem = HzTelemetry()
         }
         let measurement = adaptiveMeasurement
+        let recvBufBox = OSAllocatedUnfairLock(initialState: [UInt8](repeating: 0, count: 9216))
+        weak let weakSelf = self
         let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: netQueue)
-        src.setEventHandler { [weak self, measurement, audioRef] in
-            guard let self else { return }
-            let cap = self.udpRecvBuf.count
+        src.setEventHandler { [measurement, audioRef, fb, counters, recvBufBox] in
             while true {
-                let n = Darwin.recv(fd, &self.udpRecvBuf, cap, MSG_DONTWAIT)
+                let (n, data): (Int, Data) = recvBufBox.withLock { buf in
+                    let cap = buf.count
+                    let got = Darwin.recv(fd, &buf, cap, MSG_DONTWAIT)
+                    if got <= 0 { return (got, Data()) }
+                    return (got, Data(bytes: buf, count: got))
+                }
                 if n <= 0 { break }
-                let data = Data(bytes: self.udpRecvBuf, count: n)
-                self.bytesWindow += n
+                counters.withLock { $0.bytesWindow += n }
                 if n >= 16 &&
-                   self.udpRecvBuf[0] == UInt8(HzConstants.audioMagic & 0xFF) &&
-                   self.udpRecvBuf[1] == UInt8(HzConstants.audioMagic >> 8),
+                   data[0] == UInt8(HzConstants.audioMagic & 0xFF) &&
+                   data[1] == UInt8(HzConstants.audioMagic >> 8),
                    let decoded = Hz26Codec.decodeAudioPacket(data) {
                     audioRef?.enqueueWirelessAudio(decoded)
                     continue
                 }
                 if n >= 124 &&
-                   self.udpRecvBuf[0] == UInt8(HzConstants.dspProbeMagic & 0xFF) &&
-                   self.udpRecvBuf[1] == UInt8(HzConstants.dspProbeMagic >> 8),
+                   data[0] == UInt8(HzConstants.dspProbeMagic & 0xFF) &&
+                   data[1] == UInt8(HzConstants.dspProbeMagic >> 8),
                    let rep = Hz26Codec.parseDspProbeReply(data) {
                     let path = "\(HzBenchmarkRunner.defaultBenchDir)/dsp_probe.txt"
                     try? FileManager.default.createDirectory(atPath: HzBenchmarkRunner.defaultBenchDir, withIntermediateDirectories: true)
                     try? rep.detailedText.data(using: .utf8)?.write(to: URL(fileURLWithPath: path), options: .atomic)
-                    Task { @MainActor [weak self] in
-                        self?.dspProbeStatus = rep.summaryLine
+                    Task { @MainActor in
+                        weakSelf?.dspProbeStatus = rep.summaryLine
                     }
                     continue
                 }
-                if let parsed = self.framebuffer.applyHz26Packet(data) {
-                    if let prev = self.lastSeq {
-                        let gap = Int(parsed.seqGlobal &- prev) - 1
-                        if gap > 0 && gap < 500 { self.seqMissed += gap }
-                    }
-                    self.lastSeq = parsed.seqGlobal
-                    self.seqReceived += 1
-
-                    if let codec = parsed.lastCodec, (!parsed.isBottom || self.latestBottomOnly) {
-                        self.latestCodecTag = codec.shortTag
-                    }
-
-                    if (parsed.flags & HzConstants.flagEndOfFrame) != 0 {
-                        let isInterlaced = (parsed.flags & HzConstants.flagInterlaced) != 0
-                        if parsed.isBottom {
-                            self.botFramesWindow += 1
-                            if self.latestBottomOnly {
-                                self.latestDirtyPct = min(100.0, Double(parsed.dirtyTotal) * 100.0 / Double(HzConstants.botTiles))
-                                if let t = parsed.telemetry { self.latestTelem = t }
-                                self.latestInterlaced = isInterlaced
-                            }
-                        } else {
-                            self.topFramesWindow += 1
-                            let denom = isInterlaced ? 188.0 : Double(HzConstants.topTiles)
-                            self.latestDirtyPct = min(100.0, Double(parsed.dirtyTotal) * 100.0 / denom)
-                            let dirtyPercent = self.latestDirtyPct
-                            let receivedNs = DispatchTime.now().uptimeNanoseconds
-                            let sampled = measurement.withLock { state -> (HzAdaptiveDetail.Sample, UInt64)? in
-                                guard state.enabled, let sample = state.cadence.record(
-                                    frameId: parsed.frameId, timestampNs: receivedNs,
-                                    isKeyframe: (parsed.flags & HzConstants.flagKeyframe) != 0,
-                                    dirtyPercent: dirtyPercent
-                                ) else { return nil }
-                                return (sample, state.generation)
-                            }
-                            if let (sample, generation) = sampled {
-                                Task { @MainActor [weak self] in
-                                    self?.updateAdaptiveDetail(sample, generation: generation)
-                                }
-                            }
-                            if let t = parsed.telemetry { self.latestTelem = t }
-                            self.latestInterlaced = isInterlaced
+                if let parsed = fb.applyHz26Packet(data) {
+                    let adaptivePayload: (HzAdaptiveDetail.Sample, UInt64)? = counters.withLock { c in
+                        var result: (HzAdaptiveDetail.Sample, UInt64)? = nil
+                        if let prev = c.lastSeq {
+                            let gap = Int(parsed.seqGlobal &- prev) - 1
+                            if gap > 0 && gap < 500 { c.seqMissed += gap }
                         }
-                        self.latestHimem = (parsed.flags & HzConstants.flagHimemMode) != 0
-                        self.latestGspFmt = parsed.gspFormat
+                        c.lastSeq = parsed.seqGlobal
+                        c.seqReceived += 1
+
+                        if let codec = parsed.lastCodec, (!parsed.isBottom || c.latestBottomOnly) {
+                            c.latestCodecTag = codec.shortTag
+                        }
+
+                        if (parsed.flags & HzConstants.flagEndOfFrame) != 0 {
+                            let isInterlaced = (parsed.flags & HzConstants.flagInterlaced) != 0
+                            if parsed.isBottom {
+                                c.botFramesWindow += 1
+                                if c.latestBottomOnly {
+                                    c.latestDirtyPct = min(100.0, Double(parsed.dirtyTotal) * 100.0 / Double(HzConstants.botTiles))
+                                    if let t = parsed.telemetry { c.latestTelem = t }
+                                    c.latestInterlaced = isInterlaced
+                                }
+                            } else {
+                                c.topFramesWindow += 1
+                                let denom = isInterlaced ? 188.0 : Double(HzConstants.topTiles)
+                                c.latestDirtyPct = min(100.0, Double(parsed.dirtyTotal) * 100.0 / denom)
+                                let dirtyPercent = c.latestDirtyPct
+                                let receivedNs = DispatchTime.now().uptimeNanoseconds
+                                result = measurement.withLock { state -> (HzAdaptiveDetail.Sample, UInt64)? in
+                                    guard state.enabled, let sample = state.cadence.record(
+                                        frameId: parsed.frameId, timestampNs: receivedNs,
+                                        isKeyframe: (parsed.flags & HzConstants.flagKeyframe) != 0,
+                                        dirtyPercent: dirtyPercent
+                                    ) else { return nil }
+                                    return (sample, state.generation)
+                                }
+                                if let t = parsed.telemetry { c.latestTelem = t }
+                                c.latestInterlaced = isInterlaced
+                            }
+                            c.latestHimem = (parsed.flags & HzConstants.flagHimemMode) != 0
+                            c.latestGspFmt = parsed.gspFormat
+                        }
+                        return result
+                    }
+                    if let (sample, generation) = adaptivePayload {
+                        Task { @MainActor in
+                            weakSelf?.updateAdaptiveDetail(sample, generation: generation)
+                        }
                     }
                 }
             }
@@ -933,12 +946,16 @@ public final class HzStreamController: ObservableObject {
                 return out
             }
 
+            let counters = self.netCounters
+            let fb = self.framebuffer
+            let hostCopy = host
+            weak let weakTcpSelf = self
             while !Task.isCancelled {
                 guard let hdr = readExact(4) else { break }
                 let pType = hdr[0]
                 let pLen = Int(hdr[1]) | (Int(hdr[2]) << 8) | (Int(hdr[3]) << 16)
                 guard pLen >= 0 && pLen < 2_000_000, let body = readExact(pLen) else { break }
-                self.netQueue.async { self.bytesWindow += pLen + 4 }
+                counters.withLock { $0.bytesWindow += pLen + 4 }
 
                 if pType == 0x04 && body.count > 8 {
                     let off = Int(body[0]) | (Int(body[1]) << 8)
@@ -967,10 +984,10 @@ public final class HzStreamController: ObservableObject {
                                     strip[c * HzConstants.screenH + y] = (r << 8) | (g << 3) | b
                                 }
                             }
-                            self.framebuffer.writeLegacyStrip(isBottom: isBot, offsetX: xOff, rgb565: strip, stripCols: h)
+                            fb.writeLegacyStrip(isBottom: isBot, offsetX: xOff, rgb565: strip, stripCols: h)
                             if xOff + h >= (isBot ? HzConstants.botW : HzConstants.topW) {
-                                self.netQueue.async {
-                                    if isBot { self.botFramesWindow += 1 } else { self.topFramesWindow += 1 }
+                                counters.withLock { c in
+                                    if isBot { c.botFramesWindow += 1 } else { c.topFramesWindow += 1 }
                                 }
                             }
                         }
@@ -978,89 +995,106 @@ public final class HzStreamController: ObservableObject {
                 } else if pType == 0x01 {
                     break
                 }
+                _ = hostCopy
+                _ = weakTcpSelf
             }
         }
     }
 
     private func publishStats() {
-        netQueue.async { [weak self] in
-            guard let self else { return }
-            let fpsT = Double(self.topFramesWindow) * 2.0
-            let fpsB = Double(self.botFramesWindow) * 2.0
-            let kbps = Double(self.bytesWindow) * 2.0 / 1024.0
-            let totalSeq = self.seqReceived + self.seqMissed
-            let lossPct = totalSeq > 0 ? (Double(self.seqMissed) * 100.0 / Double(totalSeq)) : 0.0
-            let dirtyPct = self.latestDirtyPct
-            let telem = self.latestTelem
-            let himem = self.latestHimem
-            let interlaced = self.latestInterlaced
-            let codecTag = self.latestCodecTag
+        let snap = netCounters.withLock { c in
+            let fpsT = Double(c.topFramesWindow) * 2.0
+            let fpsB = Double(c.botFramesWindow) * 2.0
+            let kbps = Double(c.bytesWindow) * 2.0 / 1024.0
+            let totalSeq = c.seqReceived + c.seqMissed
+            let lossPct = totalSeq > 0 ? (Double(c.seqMissed) * 100.0 / Double(totalSeq)) : 0.0
             let fmtNames = ["RGBA8", "BGR8", "RGB565", "RGB5A1", "RGBA4"]
-            let fmtStr = Int(self.latestGspFmt) < fmtNames.count ? fmtNames[Int(self.latestGspFmt)] : "Fmt \(self.latestGspFmt)"
-
-            self.topFramesWindow = 0
-            self.botFramesWindow = 0
-            self.bytesWindow = 0
+            let fmtStr = Int(c.latestGspFmt) < fmtNames.count ? fmtNames[Int(c.latestGspFmt)] : "Fmt \(c.latestGspFmt)"
+            let out = (
+                fpsT: fpsT,
+                fpsB: fpsB,
+                kbps: kbps,
+                lossPct: lossPct,
+                dirtyPct: c.latestDirtyPct,
+                telem: c.latestTelem,
+                himem: c.latestHimem,
+                interlaced: c.latestInterlaced,
+                codecTag: c.latestCodecTag,
+                fmtStr: fmtStr
+            )
+            c.topFramesWindow = 0
+            c.botFramesWindow = 0
+            c.bytesWindow = 0
             if totalSeq > 400 {
-                self.seqReceived = 0
-                self.seqMissed = 0
+                c.seqReceived = 0
+                c.seqMissed = 0
             }
+            return out
+        }
 
-            Task { @MainActor in
-                self.stats.fpsTop = fpsT
-                self.stats.fpsBot = fpsB
-                self.stats.kbps = kbps
-                self.stats.dirtyPercent = dirtyPct
-                self.stats.packetLossPercent = lossPct
-                self.stats.telemetry = telem
-                self.stats.isHimem = himem
-                self.stats.isInterlaced = interlaced
-                self.stats.activeCodecTag = codecTag
-                self.stats.gspFormatName = fmtStr
-                if (fpsT > 0 || fpsB > 0) && !self.isBenchmarking {
-                    let modeBadge = interlaced ? "\(codecTag) 2F" : codecTag
-                    self.stats.statusText = "Streaming (\(fmtStr) · \(modeBadge))"
-                    let line = String(
-                        format: "ts=%.0f ip=%@ mode=%d pkt=%@ top=%.1f bot=%.1f kbps=%.1f dirty=%.0f%% loss=%.2f%% dma=%.2f scan=%.2f enc=%.2f net=%.2f pkts=%d drops=%d ref=%d c0=%d tier=%d codec=%@\n",
-                        Date().timeIntervalSince1970, self.hostIP, self.qualityMode.rawValue, self.packetSize.label,
-                        fpsT, fpsB, kbps, dirtyPct, lossPct,
-                        Double(telem.dmaUs) / 1000.0, Double(telem.scanUs) / 1000.0,
-                        Double(telem.encodeUs) / 1000.0, Double(telem.netUs) / 1000.0,
-                        Int(telem.pktsSent), Int(telem.eagainDrops), Int(telem.refineTiles),
-                        telem.core0Active ? 1 : 0, Int(telem.govTier), codecTag
-                    )
-                    if let d = line.data(using: .utf8) {
-                        let p = "\(HzBenchmarkRunner.defaultBenchDir)/live_stats.txt"
-                        try? FileManager.default.createDirectory(atPath: HzBenchmarkRunner.defaultBenchDir, withIntermediateDirectories: true)
-                        try? d.write(to: URL(fileURLWithPath: p), options: .atomic)
-                    }
-                    self.sessionLogTick += 1
-                    if (self.sessionLogTick % 2) == 0 {
-                        let csvPath = "\(HzBenchmarkRunner.defaultBenchDir)/session_log.csv"
-                        let fm = FileManager.default
-                        let row = String(
-                            format: "%.0f,%d,%@,%.1f,%.1f,%.1f,%.0f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%@\n",
-                            Date().timeIntervalSince1970, self.qualityMode.rawValue,
-                            self.packetSize.label.replacingOccurrences(of: ",", with: ""),
-                            fpsT, fpsB, kbps, dirtyPct, lossPct,
-                            Double(telem.dmaUs) / 1000.0, Double(telem.scanUs) / 1000.0,
-                            Double(telem.encodeUs) / 1000.0, Double(telem.netUs) / 1000.0,
-                            Int(telem.pktsSent), Int(telem.eagainDrops), Int(telem.refineTiles), codecTag
-                        )
-                        if let attrs = try? fm.attributesOfItem(atPath: csvPath),
-                           let sz = (attrs[.size] as? NSNumber)?.intValue, sz > 512 * 1024 {
-                            try? fm.removeItem(atPath: csvPath)
-                        }
-                        if !fm.fileExists(atPath: csvPath) {
-                            let hdr = "ts,mode,pkt,top_fps,bot_fps,kbps,dirty_pct,loss_pct,dma_ms,scan_ms,enc_ms,net_ms,pkts,drops,ref,codec\n"
-                            try? hdr.data(using: .utf8)?.write(to: URL(fileURLWithPath: csvPath), options: .atomic)
-                        }
-                        if let fh = FileHandle(forWritingAtPath: csvPath), let rowData = row.data(using: .utf8) {
-                            _ = try? fh.seekToEnd()
-                            try? fh.write(contentsOf: rowData)
-                            try? fh.close()
-                        }
-                    }
+        let fpsT = snap.fpsT
+        let fpsB = snap.fpsB
+        let kbps = snap.kbps
+        let lossPct = snap.lossPct
+        let dirtyPct = snap.dirtyPct
+        let telem = snap.telem
+        let himem = snap.himem
+        let interlaced = snap.interlaced
+        let codecTag = snap.codecTag
+        let fmtStr = snap.fmtStr
+
+        self.stats.fpsTop = fpsT
+        self.stats.fpsBot = fpsB
+        self.stats.kbps = kbps
+        self.stats.dirtyPercent = dirtyPct
+        self.stats.packetLossPercent = lossPct
+        self.stats.telemetry = telem
+        self.stats.isHimem = himem
+        self.stats.isInterlaced = interlaced
+        self.stats.activeCodecTag = codecTag
+        self.stats.gspFormatName = fmtStr
+        if (fpsT > 0 || fpsB > 0) && !self.isBenchmarking {
+            let modeBadge = interlaced ? "\(codecTag) 2F" : codecTag
+            self.stats.statusText = "Streaming (\(fmtStr) · \(modeBadge))"
+            let line = String(
+                format: "ts=%.0f ip=%@ mode=%d pkt=%@ top=%.1f bot=%.1f kbps=%.1f dirty=%.0f%% loss=%.2f%% dma=%.2f scan=%.2f enc=%.2f net=%.2f pkts=%d drops=%d ref=%d c0=%d tier=%d codec=%@\n",
+                Date().timeIntervalSince1970, self.hostIP, self.qualityMode.rawValue, self.packetSize.label,
+                fpsT, fpsB, kbps, dirtyPct, lossPct,
+                Double(telem.dmaUs) / 1000.0, Double(telem.scanUs) / 1000.0,
+                Double(telem.encodeUs) / 1000.0, Double(telem.netUs) / 1000.0,
+                Int(telem.pktsSent), Int(telem.eagainDrops), Int(telem.refineTiles),
+                telem.core0Active ? 1 : 0, Int(telem.govTier), codecTag
+            )
+            if let d = line.data(using: .utf8) {
+                let p = "\(HzBenchmarkRunner.defaultBenchDir)/live_stats.txt"
+                try? FileManager.default.createDirectory(atPath: HzBenchmarkRunner.defaultBenchDir, withIntermediateDirectories: true)
+                try? d.write(to: URL(fileURLWithPath: p), options: .atomic)
+            }
+            self.sessionLogTick += 1
+            if (self.sessionLogTick % 2) == 0 {
+                let csvPath = "\(HzBenchmarkRunner.defaultBenchDir)/session_log.csv"
+                let fm = FileManager.default
+                let row = String(
+                    format: "%.0f,%d,%@,%.1f,%.1f,%.1f,%.0f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%@\n",
+                    Date().timeIntervalSince1970, self.qualityMode.rawValue,
+                    self.packetSize.label.replacingOccurrences(of: ",", with: ""),
+                    fpsT, fpsB, kbps, dirtyPct, lossPct,
+                    Double(telem.dmaUs) / 1000.0, Double(telem.scanUs) / 1000.0,
+                    Double(telem.encodeUs) / 1000.0, Double(telem.netUs) / 1000.0,
+                    Int(telem.pktsSent), Int(telem.eagainDrops), Int(telem.refineTiles), codecTag
+                )
+                if let attrs = try? fm.attributesOfItem(atPath: csvPath),
+                   let sz = (attrs[.size] as? NSNumber)?.intValue, sz > 512 * 1024 {
+                    try? fm.removeItem(atPath: csvPath)
+                }
+                if !fm.fileExists(atPath: csvPath) {
+                    let hdr = "ts,mode,pkt,top_fps,bot_fps,kbps,dirty_pct,loss_pct,dma_ms,scan_ms,enc_ms,net_ms,pkts,drops,ref,codec\n"
+                    try? hdr.data(using: .utf8)?.write(to: URL(fileURLWithPath: csvPath), options: .atomic)
+                }
+                if let fh = FileHandle(forWritingAtPath: csvPath), let rowData = row.data(using: .utf8) {
+                    _ = try? fh.seekToEnd()
+                    try? fh.write(contentsOf: rowData)
+                    try? fh.close()
                 }
             }
         }

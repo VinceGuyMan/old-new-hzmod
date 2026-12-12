@@ -264,12 +264,18 @@ static int resolve_fb_pid(uint32_t fb_vaddr, u32 *out_pid) {
 // - Closes svcOpenProcess handle IMMEDIATELY after starting DMA (exact Sono HzMod 2020 pattern)
 // - Waits via kernel synchronization event (zero spin-polling, 15 ms safety timeout)
 // - Stops & closes CDMA handle BEFORE returning so a hardware CDMA channel is NEVER held across CPU/IPC!
+static uint32_t s_dma_fail_streak = 0;
+
 static int dma_copy_chunk(u32 pid, u32 src_addr, void *dst_buf, u32 bytes) {
     Handle owned_proc = 0;
     Handle src_proc = CUR_PROCESS_HANDLE;
     if (pid != 0) {
         if (R_FAILED(svcOpenProcess(&owned_proc, pid))) {
             s_st.fg_pid = 0;
+            if (++s_dma_fail_streak >= 3u) {
+                s_dma_fail_streak = 0;
+                svcSleepThread(100000000LL);
+            }
             return 0;
         }
         src_proc = owned_proc;
@@ -284,6 +290,10 @@ static int dma_copy_chunk(u32 pid, u32 src_addr, void *dst_buf, u32 bytes) {
     }
     if (R_FAILED(r)) {
         if (pid != 0) s_st.fg_pid = 0;
+        if (++s_dma_fail_streak >= 3u) {
+            s_dma_fail_streak = 0;
+            svcSleepThread(100000000LL);
+        }
         return 0;
     }
 
@@ -298,7 +308,15 @@ static int dma_copy_chunk(u32 pid, u32 src_addr, void *dst_buf, u32 bytes) {
     u32 aligned = (bytes + 31u) & ~31u;
     if (aligned > DMA_CHUNK_BYTES) aligned = DMA_CHUNK_BYTES;
     svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)dst_buf, aligned);
-    return (wr == 0 || state == DMASTATE_DONE) ? 1 : 0;
+    int ok = (wr == 0 || state == DMASTATE_DONE) ? 1 : 0;
+    if (ok) {
+        s_dma_fail_streak = 0;
+    } else if (++s_dma_fail_streak >= 3u) {
+        s_st.fg_pid = 0;
+        s_dma_fail_streak = 0;
+        svcSleepThread(100000000LL);
+    }
+    return ok;
 }
 
 static void run_dsp_probe(const HzSockAddrIn *peer, uint16_t reply_port_host, uint8_t mode, uint8_t bank) {
@@ -419,6 +437,9 @@ static void run_dsp_probe(const HzSockAddrIn *peer, uint16_t reply_port_host, ui
     hz_soc_sendto(s_udp_fd, rep, sizeof(*rep), &dst);
 }
 
+static u64 s_last_ctrl_tick = 0;
+static u64 s_ctrl_open_tick = 0;
+
 static void handle_control_packet(const uint8_t *buf, int len, const HzSockAddrIn *peer) {
     if (len < HZ26_CTRL_LEGACY_SIZE) return;
     const Hz26ControlPacket *cp = (const Hz26ControlPacket *)buf;
@@ -426,6 +447,7 @@ static void handle_control_packet(const uint8_t *buf, int len, const HzSockAddrI
 
     switch (cp->cmd) {
     case HZ26_CTRL_CMD_START_UDP: {
+        s_last_ctrl_tick = svcGetSystemTick();
         uint8_t prev_mask = s_cfg_pending.screen_mask;
         uint8_t new_mask  = cp->screen_mask ? cp->screen_mask : 0x01;
         uint8_t prev_mode = s_cfg_pending.quality_mode;
@@ -479,10 +501,15 @@ static void handle_control_packet(const uint8_t *buf, int len, const HzSockAddrI
     }
     case HZ26_CTRL_CMD_STOP:
         s_cfg_pending.streaming = 0;
+        s_last_ctrl_tick = 0;
         break;
     case HZ26_CTRL_CMD_KEYFRAME:
+        s_last_ctrl_tick = svcGetSystemTick();
         s_cfg_pending.force_kf_gen[0]++;
         s_cfg_pending.force_kf_gen[1]++;
+        break;
+    case HZ26_CTRL_CMD_PING:
+        s_last_ctrl_tick = svcGetSystemTick();
         break;
     case HZ26_CTRL_CMD_PROBE_DSP:
         run_dsp_probe(peer, cp->udp_port, cp->screen_mask, cp->quality_mode);
@@ -556,6 +583,7 @@ static void poll_control_sockets(void) {
             int acc = hz_soc_accept(s_tcp_fd, &s_tcp_peer);
             if (acc >= 0) {
                 s_ctrl_fd = acc;
+                s_ctrl_open_tick = svcGetSystemTick();
                 hz_soc_set_nonblock(s_ctrl_fd, 1);
             } else if (acc < 0 && acc != -6 && acc != -11) {
                 s_st.need_sock_reset = 1;
@@ -567,7 +595,8 @@ static void poll_control_sockets(void) {
             handle_control_packet(ctrl_buf, tn, &s_tcp_peer);
             hz_soc_close(s_ctrl_fd);
             s_ctrl_fd = -1;
-        } else if (tn == 0 || (tn < 0 && tn != -6 && tn != -11)) {
+        } else if (tn == 0 || (tn < 0 && tn != -6 && tn != -11) ||
+                   (s_ctrl_open_tick != 0 && (svcGetSystemTick() - s_ctrl_open_tick) > (TICKS_PER_US * 2000000ULL))) {
             hz_soc_close(s_ctrl_fd);
             s_ctrl_fd = -1;
         }
@@ -1703,6 +1732,40 @@ static void stop_audio_thread(void) {
     for (uint32_t i = 0; i < AUD_SLOT_COUNT; i++) s_aud_slot_len[i] = 0;
 }
 
+// Pause capture/audio, close network sockets, turn LED off, and wait for wake (0x103).
+// Returns 1 if OS shutdown/FIRM-reboot (0x100/0x108) or exit combo arrived while asleep.
+static int handle_sleep_entry(Handle notif_sem, bool notif_ok) {
+    s_cfg_pending.streaming = 0;
+    s_last_ctrl_tick = 0;
+    __sync_synchronize();
+    stop_audio_thread();
+    stop_core0_thread();
+    if (s_ctrl_fd >= 0) { hz_soc_close(s_ctrl_fd); s_ctrl_fd = -1; }
+    if (s_tcp_fd >= 0)  { hz_soc_close(s_tcp_fd);  s_tcp_fd = -1; }
+    if (s_udp_fd >= 0)  { hz_soc_close(s_udp_fd);  s_udp_fd = -1; }
+    hz_led_off();
+
+    while (1) {
+        if ((hz_read_pad_direct() & (HZ_KEY_START | HZ_KEY_SELECT)) == (HZ_KEY_START | HZ_KEY_SELECT)) {
+            return 1;
+        }
+        if (notif_ok && svcWaitSynchronization(notif_sem, 250000000LL) == 0) {
+            u32 nid = 0;
+            if (R_SUCCEEDED(srvReceiveNotification(&nid))) {
+                if (nid == 0x100 || nid == 0x108) return 1;
+                if (nid == 0x103) break;
+            }
+        } else if (!notif_ok) {
+            svcSleepThread(250000000LL);
+            break;
+        }
+    }
+
+    s_st.need_sock_reset = 1;
+    s_st.led_state = -1;
+    return 0;
+}
+
 int main(void) {
     memset(&s_st, 0, sizeof(s_st));
     memset((void *)&s_cfg_pending, 0, sizeof(s_cfg_pending));
@@ -1727,10 +1790,13 @@ int main(void) {
 
     srvInit();
     Handle notif_sem = 0;
-    bool sub_100 = false, sub_108 = false;
+    bool sub_100 = false, sub_101 = false, sub_102 = false, sub_103 = false, sub_108 = false;
     bool notif_ok = R_SUCCEEDED(srvEnableNotification(&notif_sem));
     if (notif_ok) {
         sub_100 = R_SUCCEEDED(srvSubscribe(0x100));
+        sub_101 = R_SUCCEEDED(srvSubscribe(0x101));
+        sub_102 = R_SUCCEEDED(srvSubscribe(0x102));
+        sub_103 = R_SUCCEEDED(srvSubscribe(0x103));
         sub_108 = R_SUCCEEDED(srvSubscribe(0x108));
     }
     hz_led_init();
@@ -1784,13 +1850,29 @@ int main(void) {
     uint32_t wifi_poll_ctr = 0;
 
     while (1) {
-        // 0. Graceful OS shutdown / FIRM-reboot guard (0x100 / 0x108) — turn LED cleanly off on TWL_FIRM or HIMEM switch!
+        // 0. Graceful OS shutdown / FIRM-reboot (0x100/0x108) & Sleep/Wake guard (0x101/0x102/0x103)
         if (notif_ok && svcWaitSynchronization(notif_sem, 0) == 0) {
             u32 nid = 0;
-            if (R_SUCCEEDED(srvReceiveNotification(&nid)) && (nid == 0x100 || nid == 0x108)) {
-                hz_led_off();
-                break;
+            if (R_SUCCEEDED(srvReceiveNotification(&nid))) {
+                if (nid == 0x100 || nid == 0x108) {
+                    hz_led_off();
+                    break;
+                }
+                if (nid == 0x101 || nid == 0x102) {
+                    if (handle_sleep_entry(notif_sem, notif_ok)) {
+                        hz_led_off();
+                        break;
+                    }
+                    continue;
+                }
             }
+        }
+
+        // 0b. Stale-client keepalive watchdog (stop streaming if viewer crashes/sleeps for >10s)
+        if (s_cfg_pending.streaming && s_last_ctrl_tick != 0 &&
+            (svcGetSystemTick() - s_last_ctrl_tick) > (TICKS_PER_US * 10000000ULL)) {
+            s_cfg_pending.streaming = 0;
+            s_last_ctrl_tick = 0;
         }
 
         // 1. Clean shutdown combo (START + SELECT via direct pad IO)
@@ -1923,6 +2005,9 @@ net_cleanup:
 cleanup:
     if (notif_ok) {
         if (sub_108) srvUnsubscribe(0x108);
+        if (sub_103) srvUnsubscribe(0x103);
+        if (sub_102) srvUnsubscribe(0x102);
+        if (sub_101) srvUnsubscribe(0x101);
         if (sub_100) srvUnsubscribe(0x100);
         svcCloseHandle(notif_sem);
     }

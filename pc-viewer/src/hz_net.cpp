@@ -57,6 +57,56 @@ inline void closeNativeSocket(NativeSocket s) {
 }
 #endif
 
+bool isTransientRecvError() {
+#ifdef _WIN32
+    const int err = WSAGetLastError();
+    return err == WSAETIMEDOUT || err == WSAEWOULDBLOCK || err == WSAEINTR || err == WSAECONNRESET;
+#else
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNREFUSED;
+#endif
+}
+
+NativeSocket openAndBindUdpSocket(uint16_t &outLocalPort) {
+    NativeSocket fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd == kInvalidSock) {
+        return kInvalidSock;
+    }
+
+    int rcvBuf = 2 * 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char *>(&rcvBuf), sizeof(rcvBuf));
+
+#ifdef _WIN32
+    DWORD timeoutMs = 40;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
+#else
+    timeval tv{};
+    tv.tv_sec = 0;
+    tv.tv_usec = 40000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+
+    sockaddr_in bindAddr{};
+    bindAddr.sin_family = AF_INET;
+    bindAddr.sin_addr.s_addr = htonl(INADDR_ANY);
+    bindAddr.sin_port = htons(HZ26_DATA_UDP_PORT);
+
+    if (bind(fd, reinterpret_cast<const sockaddr *>(&bindAddr), sizeof(bindAddr)) != 0) {
+        bindAddr.sin_port = htons(0);
+        if (bind(fd, reinterpret_cast<const sockaddr *>(&bindAddr), sizeof(bindAddr)) != 0) {
+            closeNativeSocket(fd);
+            return kInvalidSock;
+        }
+    }
+
+    sockaddr_in actualAddr{};
+    socklen_t actualLen = static_cast<socklen_t>(sizeof(actualAddr));
+    outLocalPort = HZ26_DATA_UDP_PORT;
+    if (getsockname(fd, reinterpret_cast<sockaddr *>(&actualAddr), &actualLen) == 0) {
+        outLocalPort = ntohs(actualAddr.sin_port);
+    }
+    return fd;
+}
+
 uint8_t bottomDivFor(HzBottomMode mode) {
     switch (mode) {
     case HzBottomMode::Smart: return HZ26_BOT_DIV_SMART;
@@ -209,50 +259,14 @@ void HzNetClient::workerLoop(HzStreamConfig cfg) {
         return;
     }
 
-    NativeSocket fd = socket(AF_INET, SOCK_DGRAM, 0);
+    uint16_t localPort = HZ26_DATA_UDP_PORT;
+    NativeSocket fd = openAndBindUdpSocket(localPort);
     if (fd == kInvalidSock) {
         std::lock_guard<std::mutex> lock(statsMutex_);
         stats_.connected = false;
-        stats_.statusText = "Failed to open UDP socket";
+        stats_.statusText = "Failed to bind local UDP port";
         running_.store(false);
         return;
-    }
-
-    int rcvBuf = 2 * 1024 * 1024;
-    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char *>(&rcvBuf), sizeof(rcvBuf));
-
-#ifdef _WIN32
-    DWORD timeoutMs = 40;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
-#else
-    timeval tv{};
-    tv.tv_sec = 0;
-    tv.tv_usec = 40000;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-#endif
-
-    sockaddr_in bindAddr{};
-    bindAddr.sin_family = AF_INET;
-    bindAddr.sin_addr.s_addr = htonl(INADDR_ANY);
-    bindAddr.sin_port = htons(HZ26_DATA_UDP_PORT);
-
-    if (bind(fd, reinterpret_cast<const sockaddr *>(&bindAddr), sizeof(bindAddr)) != 0) {
-        bindAddr.sin_port = htons(0);
-        if (bind(fd, reinterpret_cast<const sockaddr *>(&bindAddr), sizeof(bindAddr)) != 0) {
-            closeNativeSocket(fd);
-            std::lock_guard<std::mutex> lock(statsMutex_);
-            stats_.connected = false;
-            stats_.statusText = "Failed to bind local UDP port";
-            running_.store(false);
-            return;
-        }
-    }
-
-    sockaddr_in actualAddr{};
-    socklen_t actualLen = static_cast<socklen_t>(sizeof(actualAddr));
-    uint16_t localPort = HZ26_DATA_UDP_PORT;
-    if (getsockname(fd, reinterpret_cast<sockaddr *>(&actualAddr), &actualLen) == 0) {
-        localPort = ntohs(actualAddr.sin_port);
     }
 
     sendControl(HZ26_CTRL_CMD_START_UDP, cfg, localPort, static_cast<uintptr_t>(fd));
@@ -262,6 +276,7 @@ void HzNetClient::workerLoop(HzStreamConfig cfg) {
     auto lastKeepalive = Clock::now();
     auto lastWindow = Clock::now();
     auto lastPacketAt = Clock::time_point{};
+    int recvErrStreak = 0;
 
     uint64_t bytesWindow = 0;
     int topFramesWindow = 0;
@@ -316,7 +331,20 @@ void HzNetClient::workerLoop(HzStreamConfig cfg) {
             &fromLen
         );
 
-        if (n >= 2) {
+        if (n < 0) {
+            if (!isTransientRecvError() && ++recvErrStreak >= 5) {
+                closeNativeSocket(fd);
+                fd = kInvalidSock;
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                fd = openAndBindUdpSocket(localPort);
+                recvErrStreak = 0;
+                if (fd != kInvalidSock) {
+                    sendControl(HZ26_CTRL_CMD_START_UDP, cfg, localPort, static_cast<uintptr_t>(fd));
+                    lastKeepalive = Clock::now();
+                }
+            }
+        } else if (n >= 2) {
+            recvErrStreak = 0;
             lastPacketAt = Clock::now();
             bytesWindow += static_cast<uint64_t>(n);
 
