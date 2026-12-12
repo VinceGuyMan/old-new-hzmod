@@ -252,7 +252,15 @@ static int resolve_fb_pid(uint32_t fb_vaddr, u32 *out_pid) {
     }
 
     u32 pid = 0;
-    if (R_FAILED(NS_LaunchTitle(progid, 0, &pid)) || pid == 0) {
+    srvSetBlockingPolicy(true);
+    Result nsrc = nsInit();
+    srvSetBlockingPolicy(false);
+    if (R_FAILED(nsrc)) {
+        return 0;
+    }
+    Result lrc = NS_LaunchTitle(progid, 0, &pid);
+    nsExit();
+    if (R_FAILED(lrc) || pid == 0) {
         return 0;
     }
     s_st.fg_pid = pid;
@@ -1774,7 +1782,6 @@ int main(void) {
 
     acInit();
     hz_gsp_init();
-    nsInit();
 
     while (1) {
         if (notif_ok && svcWaitSynchronization(notif_sem, 0) == 0) {
@@ -1983,9 +1990,9 @@ cleanup:
         if (sub_100) srvUnsubscribe(0x100);
         svcCloseHandle(notif_sem);
     }
-    nsExit();
     hz_gsp_exit();
     acExit();
+    hz_led_off();
     hz_led_exit();
     srvExit();
     return 0;

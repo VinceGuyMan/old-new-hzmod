@@ -309,11 +309,31 @@ static inline int touch_in(const touchPosition *t, int x, int y, int w, int h) {
     return (t->px >= x && t->px < (x + w) && t->py >= y && t->py < (y + h));
 }
 
+static void loader_stop_sysmodule(void) {
+    srvSetBlockingPolicy(true);
+    Result rc = nsInit();
+    srvSetBlockingPolicy(false);
+    if (R_SUCCEEDED(rc)) {
+        NS_TerminateProcessTID(HZ26_SYSMODULE_TID, 2000000000ULL);
+        nsExit();
+    }
+}
+
+static Result loader_launch_sysmodule(void) {
+    u32 pid = 0;
+    srvSetBlockingPolicy(true);
+    Result rc = nsInit();
+    srvSetBlockingPolicy(false);
+    if (R_FAILED(rc)) return rc;
+    Result ret = NS_LaunchTitle(HZ26_SYSMODULE_TID, 0, &pid);
+    nsExit();
+    return ret;
+}
+
 int main(void) {
     srvInit();
     aptInit();
     bool hid_ok = R_SUCCEEDED(hidInit());
-    nsInit();
     hz_led_init();
 
     gfxInitDefault();
@@ -397,19 +417,19 @@ int main(void) {
             }
 
             if ((kdown & KEY_A) || ((kdown & KEY_TOUCH) && touch_in(&touch, 12, 124, 144, 48))) {
-                NS_TerminateProcessTID(HZ26_SYSMODULE_TID, 2000000000ULL);
+                loader_stop_sysmodule();
                 launch_sysmodule = 1;
                 break;
             }
             if ((kdown & KEY_X) || ((kdown & KEY_TOUCH) && touch_in(&touch, 164, 124, 144, 48))) {
-                NS_TerminateProcessTID(HZ26_SYSMODULE_TID, 2000000000ULL);
+                loader_stop_sysmodule();
                 hz_led_solid(0xFF, 0x80, 0x00);
                 aptSetChainloader(HZ26_LOADER_HIMEM_TID, 1);
                 chainloading = 1;
                 break;
             }
             if ((kdown & KEY_Y) || ((kdown & KEY_TOUCH) && touch_in(&touch, 12, 180, 144, 46))) {
-                NS_TerminateProcessTID(HZ26_SYSMODULE_TID, 2000000000ULL);
+                loader_stop_sysmodule();
                 hz_led_off();
                 break;
             }
@@ -427,8 +447,7 @@ int main(void) {
     }
 
     if (launch_sysmodule) {
-        u32 pid = 0;
-        Result ret = NS_LaunchTitle(HZ26_SYSMODULE_TID, 0, &pid);
+        Result ret = loader_launch_sysmodule();
         if (R_FAILED(ret)) {
             hz_led_solid(0xFF, 0x00, 0x00);
             svcSleepThread(1500000000LL);
@@ -437,7 +456,6 @@ int main(void) {
     }
 
     hz_led_exit();
-    nsExit();
     if (hid_ok) hidExit();
     aptExit();
     srvExit();

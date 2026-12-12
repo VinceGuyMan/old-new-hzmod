@@ -1,10 +1,9 @@
 #include "mcu_led.h"
+#include <3ds/result.h>
 #include <3ds/ipc.h>
 #include <3ds/srv.h>
 #include <3ds/svc.h>
 #include <string.h>
-
-static Handle s_mcu_handle = 0;
 
 typedef struct __attribute__((packed)) {
     u8 delay;
@@ -17,28 +16,28 @@ typedef struct __attribute__((packed)) {
 } McuLedPattern;
 
 void hz_led_init(void) {
-    if (!s_mcu_handle) {
-        srvGetServiceHandle(&s_mcu_handle, "mcu::HWC");
-    }
+    // Zero-hold: mcu::HWC handles are opened per-write and closed immediately
 }
 
 void hz_led_exit(void) {
-    if (s_mcu_handle) {
-        hz_led_off();
-        svcCloseHandle(s_mcu_handle);
-        s_mcu_handle = 0;
-    }
+    // No persistent handle held; callers invoke hz_led_off() explicitly when shutting down
 }
 
 static void mcu_apply(const McuLedPattern *pat) {
-    if (!s_mcu_handle) return;
+    Handle h = 0;
+    srvSetBlockingPolicy(true);
+    Result rc = srvGetServiceHandle(&h, "mcu::HWC");
+    srvSetBlockingPolicy(false);
+    if (R_FAILED(rc) || !h) return;
+
     u32 *ipc = getThreadCommandBuffer();
     ipc[0] = IPC_MakeHeader(0x2, 2, 2); // WriteRegister (0x00020082)
     ipc[1] = 0x2D;                      // RGB LED pattern register
     ipc[2] = sizeof(McuLedPattern);
     ipc[3] = (sizeof(McuLedPattern) << 4) | 0xA;
     ipc[4] = (u32)pat;
-    svcSendSyncRequest(s_mcu_handle);
+    svcSendSyncRequest(h);
+    svcCloseHandle(h);
 }
 
 void hz_led_solid(uint8_t r, uint8_t g, uint8_t b) {
