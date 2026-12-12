@@ -4,6 +4,14 @@ Modernized wireless video + stereo audio streaming for **Old Nintendo 3DS / 3DS 
 
 > **Docs:** [Game & HIMEM Compatibility (`COMPATIBILITY.md`)](COMPATIBILITY.md) · [Hardware Benchmarks (`BENCHMARKS.md`)](BENCHMARKS.md) · [Freezes & Stability Postmortem (`FREEZES_AND_FIXES.md`)](FREEZES_AND_FIXES.md)
 
+> [!CAUTION]
+> **Match the Loader Mode (`64 MB` Standard vs. `80 MB` Extended HIMEM) to Your Game**
+>
+> Launching a standard `64 MB` retail game (such as *Metal Gear Solid: Snake Eater 3D*, *Mario Kart 7*, or *Ocarina of Time 3D*) while booted in **`80 MB` Extended HIMEM** mode — or launching an Extended-Memory game (such as *Pokémon Sun / Moon / Ultra Sun / Ultra Moon*, *Super Smash Bros. for 3DS*, or *Monster Hunter 4 Ultimate / XX*) without HIMEM — **can cause immediate freezes or hard crashes on Old 3DS hardware.**
+>
+> - Check **[`COMPATIBILITY.md`](COMPATIBILITY.md)** for the full Standard vs. Extended HIMEM game lists and verified launch rules before switching modes.
+> - Review **[`FREEZES_AND_FIXES.md`](FREEZES_AND_FIXES.md)** for hardware freeze history, root causes, and resolved stability bugs.
+
 ---
 
 ## Showcase

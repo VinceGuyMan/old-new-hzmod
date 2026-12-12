@@ -41,7 +41,7 @@ jobs:
           Copy-Item "build-pc/Release/HorizonPC.exe" "$stage/"
           Copy-Item "LICENSE" "$stage/"
           @"
-          HorizonPC v2.7.6 - Old "New" HzMod Viewer (Windows x64)
+          HorizonPC v2.7.7 - Old "New" HzMod Viewer (Windows x64)
           ======================================================
 
           Quick Start:
@@ -92,7 +92,7 @@ jobs:
           cp build-pc/HorizonPC dist-linux/
           cp LICENSE dist-linux/
           cat > dist-linux/README.txt <<'EOF'
-          HorizonPC v2.7.6 - Old "New" HzMod Viewer (Linux x86_64)
+          HorizonPC v2.7.7 - Old "New" HzMod Viewer (Linux x86_64)
           =========================================================
 
           Requires runtime SDL2 shared library (e.g. `sudo apt install libsdl2-2.0-0`).

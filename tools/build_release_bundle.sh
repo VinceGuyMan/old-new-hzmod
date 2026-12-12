@@ -2,7 +2,7 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-VERSION="${APP_VERSION:-2.7.6}"
+VERSION="${APP_VERSION:-2.7.7}"
 REL_DIR="$ROOT/build/release/v${VERSION}"
 
 echo "=== [1/5] Building 3DS Sysmodule & Loaders ==="

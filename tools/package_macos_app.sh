@@ -4,7 +4,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 BIN="$ROOT/macos-viewer/.build/release/HorizonMac"
 APP_NAME="${APP_NAME:-HorizonMac Live}"
 BUNDLE_ID="${BUNDLE_ID:-org.oldnewhzmod.horizonmac}"
-APP_VERSION="${APP_VERSION:-2.7.6}"
+APP_VERSION="${APP_VERSION:-2.7.7}"
 APP="$ROOT/build/${APP_NAME}.app"
 
 if [ ! -x "$BIN" ]; then

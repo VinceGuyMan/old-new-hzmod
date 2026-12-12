@@ -26,7 +26,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr const char *kAppVersion = "2.7.6";
+constexpr const char *kAppVersion = "2.7.7";
 
 struct AudioCallbackCtx {
     hzpc::HzAudioEngine *engine = nullptr;

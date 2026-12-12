@@ -58,10 +58,10 @@ $(BUILD)/himem.bnr: assets/banner_himem.cgfx $(BUILD)/chime.wav
 	$(BANNERTOOL) makebanner -ci assets/banner_himem.cgfx -a $(BUILD)/chime.wav -o $@
 
 $(OUT_STD): $(BUILD)/HzLoad2026.elf $(BUILD)/std.bnr $(BUILD)/std.smdh assets/cia.rsf
-	$(MAKEROM) -f cia -o $@ -rsf assets/cia.rsf -target t -exefslogo -elf $< -banner $(BUILD)/std.bnr -icon $(BUILD)/std.smdh -major 2 -minor 7 -micro 6
+	$(MAKEROM) -f cia -o $@ -rsf assets/cia.rsf -target t -exefslogo -elf $< -banner $(BUILD)/std.bnr -icon $(BUILD)/std.smdh -major 2 -minor 7 -micro 7
 
 $(OUT_HIMEM): $(BUILD)/HzLoad2026_HIMEM.elf $(BUILD)/himem.bnr $(BUILD)/himem.smdh assets/cia_himem.rsf
-	$(MAKEROM) -f cia -o $@ -rsf assets/cia_himem.rsf -target t -exefslogo -elf $< -banner $(BUILD)/himem.bnr -icon $(BUILD)/himem.smdh -major 2 -minor 7 -micro 6
+	$(MAKEROM) -f cia -o $@ -rsf assets/cia_himem.rsf -target t -exefslogo -elf $< -banner $(BUILD)/himem.bnr -icon $(BUILD)/himem.smdh -major 2 -minor 7 -micro 7
 
 clean:
 	rm -rf $(BUILD) $(OUT_STD) $(OUT_HIMEM)
