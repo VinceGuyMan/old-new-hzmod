@@ -2,6 +2,8 @@
 
 Modernized wireless video + stereo audio streaming for **Old Nintendo 3DS / 3DS XL / 2DS** (`ARM11 MPCore` 268 MHz, 128 MB FCRAM) paired with native desktop viewers for **Windows, Linux (`HorizonPC`), and macOS (`HorizonMac Live`)**.
 
+> **Docs:** [Game & HIMEM Compatibility (`COMPATIBILITY.md`)](COMPATIBILITY.md) · [Hardware Benchmarks (`BENCHMARKS.md`)](BENCHMARKS.md) · [Freezes & Stability Postmortem (`FREEZES_AND_FIXES.md`)](FREEZES_AND_FIXES.md)
+
 ---
 
 ## Showcase
