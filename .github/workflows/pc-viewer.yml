@@ -1,0 +1,114 @@
+name: Build HorizonPC (Windows & Linux)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "pc-viewer/**"
+      - "sysmodule/include/hz26_protocol.h"
+      - "sysmodule/src/codec_tile.c"
+      - ".github/workflows/pc-viewer.yml"
+  pull_request:
+    paths:
+      - "pc-viewer/**"
+      - "sysmodule/include/hz26_protocol.h"
+      - "sysmodule/src/codec_tile.c"
+      - ".github/workflows/pc-viewer.yml"
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure HorizonPC (MSVC + static SDL2)
+        run: cmake -S pc-viewer -B build-pc -DHZPC_FETCH_SDL2=ON
+
+      - name: Build Release
+        run: cmake --build build-pc --config Release --parallel
+
+      - name: Run HorizonPC core tests
+        run: ctest --test-dir build-pc -C Release --output-on-failure
+
+      - name: Package HorizonPC-Windows-x64.zip
+        shell: pwsh
+        run: |
+          $stage = "dist-win"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "build-pc/Release/HorizonPC.exe" "$stage/"
+          Copy-Item "LICENSE" "$stage/"
+          @"
+          HorizonPC v2.7.6 - Old "New" HzMod Viewer (Windows x64)
+          ======================================================
+
+          Quick Start:
+          1. Install HzMod2026.cia and HzLoad2026.cia (and optionally HzLoad2026_HIMEM.cia) on your Nintendo 3DS / 2DS.
+          2. Open Old "New" HzMod on your 3DS and press A (or tap [A] START).
+          3. Launch HorizonPC.exe, allow Private/Local Network UDP access if Windows Firewall prompts,
+             enter your 3DS IP address, and click Connect (UDP port 6465).
+
+          Controls:
+          - F11: Toggle fullscreen
+          - Screenshot button: Saves composite PNG to your Pictures folder
+          - Top bar & Live Telemetry HUD: Quality modes, Bottom mode, Audio mute/volume, Layout & Backdrop themes
+
+          Licensed under GNU GPLv3 (see LICENSE).
+          "@ | Set-Content -Encoding UTF8 "$stage/README.txt"
+          Compress-Archive -Path "$stage/*" -DestinationPath "HorizonPC-Windows-x64.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HorizonPC-Windows-x64
+          path: HorizonPC-Windows-x64.zip
+
+  build-linux:
+    name: Linux x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install SDL2 development libraries
+        run: sudo apt-get update && sudo apt-get install -y libsdl2-dev
+
+      - name: Configure HorizonPC
+        run: cmake -S pc-viewer -B build-pc -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build Release
+        run: cmake --build build-pc --parallel
+
+      - name: Run HorizonPC core tests & CLI smoke check
+        run: |
+          ctest --test-dir build-pc --output-on-failure
+          ./build-pc/HorizonPC --version
+
+      - name: Package HorizonPC-Linux-x86_64.tar.gz
+        run: |
+          mkdir -p dist-linux
+          cp build-pc/HorizonPC dist-linux/
+          cp LICENSE dist-linux/
+          cat > dist-linux/README.txt <<'EOF'
+          HorizonPC v2.7.6 - Old "New" HzMod Viewer (Linux x86_64)
+          =========================================================
+
+          Requires runtime SDL2 shared library (e.g. `sudo apt install libsdl2-2.0-0`).
+
+          Quick Start:
+          1. Install HzMod2026.cia and HzLoad2026.cia on your Nintendo 3DS / 2DS.
+          2. Launch Old "New" HzMod on your 3DS and press A.
+          3. Run `./HorizonPC`, enter your 3DS IP address, and click Connect (UDP port 6465).
+
+          Controls: F11 toggles fullscreen; Screenshot saves PNGs to ~/Pictures or ~/Desktop.
+          Licensed under GNU GPLv3 (see LICENSE).
+          EOF
+          tar -czf HorizonPC-Linux-x86_64.tar.gz -C dist-linux HorizonPC README.txt LICENSE
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HorizonPC-Linux-x86_64
+          path: HorizonPC-Linux-x86_64.tar.gz

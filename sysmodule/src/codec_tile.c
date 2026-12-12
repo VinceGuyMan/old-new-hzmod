@@ -53,10 +53,15 @@ static inline uint32_t gsp_fmt_bpp(uint32_t fmt) {
     }
 }
 
-#if defined(__GNUC__)
-#define HZ26_NOINLINE __attribute__((noinline))
+#if defined(__GNUC__) || defined(__clang__)
+#define HZ26_NOINLINE      __attribute__((noinline))
+#define HZ26_ALWAYS_INLINE __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#define HZ26_NOINLINE      __declspec(noinline)
+#define HZ26_ALWAYS_INLINE __forceinline
 #else
 #define HZ26_NOINLINE
+#define HZ26_ALWAYS_INLINE
 #endif
 
 HZ26_NOINLINE void hz26_hash_strip_tiles(
@@ -314,7 +319,7 @@ void hz26_convert_raw_tile_2x2_to_rgb565(
     }
 }
 
-static inline __attribute__((always_inline)) void average_top_columns_8bit(
+static inline HZ26_ALWAYS_INLINE void average_top_columns_8bit(
     const uint8_t *left, const uint8_t *right, uint32_t bpp, int box, uint16_t *dst
 ) {
     const uint32_t shift = box ? 2u : 1u;
@@ -337,7 +342,11 @@ static inline __attribute__((always_inline)) void average_top_columns_8bit(
 
 static inline uint32_t load_aligned_word(const uint8_t *src) {
     uint32_t word;
+#if defined(__GNUC__) || defined(__clang__)
     memcpy(&word, __builtin_assume_aligned(src, sizeof(word)), sizeof(word));
+#else
+    memcpy(&word, src, sizeof(word));
+#endif
     return word;
 }
 

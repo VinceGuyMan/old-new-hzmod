@@ -1,6 +1,6 @@
 # Old "New" HzMod (`HzMod 2026` & `HorizonMac`)
 
-Modernized wireless video + stereo audio streaming for **Old Nintendo 3DS / 3DS XL / 2DS** (`ARM11 MPCore` 268 MHz, 128 MB FCRAM) paired with a native Apple Silicon Swift/MetalFX macOS viewer (**HorizonMac Live**).
+Modernized wireless video + stereo audio streaming for **Old Nintendo 3DS / 3DS XL / 2DS** (`ARM11 MPCore` 268 MHz, 128 MB FCRAM) paired with native desktop viewers for **Windows, Linux (`HorizonPC`), and macOS (`HorizonMac Live`)**.
 
 ---
 
@@ -17,11 +17,9 @@ Modernized wireless video + stereo audio streaming for **Old Nintendo 3DS / 3DS 
   - `HzLoad2026` (Standard / Unified): `000400000DFA2600`
   - `HzLoad2026_HIMEM` (80 MB): `000400000DFA2700`
 
-### macOS Viewer (`HorizonMac Live.app`)
-- **MetalFX Spatial Upscaling + RCAS Sharpening** on Apple Silicon (macOS 14+).
-- **Adaptive Detail + Auto-Tune**: Automatically balances image detail and frame pacing.
-- **Customizable Viewport Backdrops**: `Midnight Grid`, `Cobalt Horizon`, `Obsidian`, and `Pure Black`, plus stacked, side-by-side, top-focus, and bottom-focus layouts.
-- **Built-in Live Telemetry & Popout Inspector**: FPS, packet cadence, DSP audio sync, and one-click PNG screenshots.
+### Desktop Viewers (`HorizonPC` for Windows & Linux · `HorizonMac Live` for macOS)
+- **Windows & Linux (`HorizonPC`)**: Fast native C++17 / SDL2 + Dear ImGui viewer supporting all adaptive dirty-tile video codecs, wireless stereo IMA-ADPCM + Catmull-Rom cubic audio playback, `Midnight Grid` / `Cobalt Horizon` / `Obsidian` / `Pure Black` backdrops, 4 screen layouts, PNG screenshots, and a live telemetry HUD.
+- **macOS (`HorizonMac Live.app`)**: Native Apple Silicon Swift/Metal viewer with **MetalFX Spatial Upscaling + RCAS Sharpening** (macOS 14+), **Adaptive Detail + Auto-Tune**, and a popout inspector.
 
 ---
 
@@ -33,7 +31,12 @@ Modernized wireless video + stereo audio streaming for **Old Nintendo 3DS / 3DS 
 3. *(Optional)* Install **`HzLoad2026_HIMEM.cia`** if you play 80 MB Extended Memory games.
 4. Launch **Old "New" HzMod** from the HOME Menu and press **`A`** (or tap **`[A] START`** on the touchscreen). Wait for the notification LED to light up.
 
-### On macOS
+### On Windows & Linux (`HorizonPC`)
+1. Download **`HorizonPC-Windows-x64.zip`** (Windows) or **`HorizonPC-Linux-x86_64.tar.gz`** (Linux; requires `libsdl2-2.0-0`) from Releases.
+2. Extract the archive and run **`HorizonPC.exe`** (Windows) or **`./HorizonPC`** (Linux). Allow UDP local network access if prompted by your firewall.
+3. Enter your 3DS IP address and click **Connect** (press **`F11`** anytime to toggle fullscreen).
+
+### On macOS (`HorizonMac Live`)
 1. Unzip `HorizonMac-Live-macOS-arm64.zip` and move **`HorizonMac Live.app`** into `/Applications`.
 2. Open `HorizonMac Live.app`, grant Local Network permission when prompted, enter your 3DS IP address, and click **Connect**.
 
@@ -60,6 +63,11 @@ cmake -S tests -B build/tests && cmake --build build/tests && ctest --test-dir b
 swift test --package-path macos-viewer
 swift build --package-path macos-viewer -c release
 ./tools/package_macos_app.sh
+
+# Build HorizonPC (Windows / Linux / macOS cross-platform SDL2 viewer)
+cmake -S pc-viewer -B build/pc-viewer -DCMAKE_BUILD_TYPE=Release
+cmake --build build/pc-viewer --parallel
+ctest --test-dir build/pc-viewer --output-on-failure
 
 # Or build the full release bundle (CIAs + macOS .zip + SHA256SUMS.txt)
 ./tools/build_release_bundle.sh

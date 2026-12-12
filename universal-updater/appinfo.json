@@ -1,7 +1,7 @@
 {
   "title": "Old \"New\" HzMod",
   "author": "VinceGuyMan & Old New HzMod Contributors",
-  "description": "Modern wireless video + stereo audio streamer for Old 3DS / 2DS (Standard 64MB & HIMEM 80MB) with a native MetalFX macOS viewer.",
+  "description": "Modern wireless video + stereo audio streamer for Old 3DS / 2DS (Standard 64MB & HIMEM 80MB) with native Windows, Linux & macOS viewers.",
   "systems": [
     "3DS"
   ],

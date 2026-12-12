@@ -8,6 +8,16 @@
 extern "C" {
 #endif
 
+#if defined(_MSC_VER)
+#define HZ26_PACK_BEGIN __pragma(pack(push, 1))
+#define HZ26_PACK_END   __pragma(pack(pop))
+#define HZ26_PACKED
+#else
+#define HZ26_PACK_BEGIN
+#define HZ26_PACK_END
+#define HZ26_PACKED __attribute__((packed))
+#endif
+
 // Configurable project branding (easy to rename once final project name is chosen)
 #ifndef HZ26_PROJECT_NAME
 #define HZ26_PROJECT_NAME "HzMod2026"
@@ -103,7 +113,8 @@ typedef enum {
 } Hz26TopSampler;
 #define HZ26_TELEM_SAMPLER_SHIFT 4u
 
-typedef struct __attribute__((packed)) {
+HZ26_PACK_BEGIN
+typedef struct HZ26_PACKED {
     uint8_t  magic;         // HZ26_CTRL_MAGIC (0x5A)
     uint8_t  cmd;           // HZ26_CTRL_CMD_*
     uint16_t udp_port;      // Client UDP receive port (default 6465)
@@ -117,10 +128,12 @@ typedef struct __attribute__((packed)) {
     uint8_t  refine_budget; // max refinement tiles per top frame (0 = default 24)
     uint8_t  top_sampler;   // Hz26TopSampler, formerly reserved
 } Hz26ControlPacket;
+HZ26_PACK_END
 
 // 16-byte UDP Datagram Header (followed by `tile_count` Hz26TileRecord items,
 // and optionally a 16-byte Hz26Telemetry trailer when HZ26_FLAG_HAS_TELEMETRY is set)
-typedef struct __attribute__((packed)) {
+HZ26_PACK_BEGIN
+typedef struct HZ26_PACKED {
     uint16_t magic;          // HZ26_UDP_MAGIC (0x365A)
     uint16_t frame_id;       // Monotonic per-screen frame counter
     uint8_t  screen_and_fmt; // bit 7: screen (0=top, 1=bot), bits 0..2: original GSP format
@@ -132,23 +145,29 @@ typedef struct __attribute__((packed)) {
     uint16_t seq_global;     // Global UDP packet sequence number (for loss % calculation)
     uint16_t header_crc16;   // CRC16-CCITT over header (with crc=0) + payload
 } Hz26UdpHeader;
+HZ26_PACK_END
 
 // Per-tile record inside UDP payload (4-byte header + `len` bytes of encoded data)
-typedef struct __attribute__((packed)) {
+HZ26_PACK_BEGIN
+typedef struct HZ26_PACKED {
     uint16_t tile_idx;      // strip * 15 + ty (0..374 top, 0..299 bottom)
     uint16_t codec_and_len; // bits 13..15: Hz26TileCodec (0..7), bits 0..12: byte length (<= 512)
 } Hz26TileHeader;
+HZ26_PACK_END
 
 // Optional 16-byte telemetry trailer appended to the last packet of a frame
-typedef struct __attribute__((packed)) {
+HZ26_PACK_BEGIN
+typedef struct HZ26_PACKED {
     uint32_t dma_us;     // Total CDMA wait time for this frame (microseconds)
     uint32_t scan_us;    // Format convert + dirty-tile scan time (microseconds)
     uint32_t encode_us;  // Tile compression time (microseconds)
     uint32_t net_us;     // soc:U UDP sendto time (microseconds)
 } Hz26Telemetry;
+HZ26_PACK_END
 
 // Optional 16-byte v2 telemetry extension appended right after Hz26Telemetry when HZ26_FLAG_TELEM_V2 is set
-typedef struct __attribute__((packed)) {
+HZ26_PACK_BEGIN
+typedef struct HZ26_PACKED {
     uint16_t pkts_sent;     // sendto calls this frame
     uint16_t eagain_drops;  // sendto returned -11/-6 (dropped datagrams)
     uint32_t loop_us;       // full main-loop period (microseconds)
@@ -157,8 +176,10 @@ typedef struct __attribute__((packed)) {
     uint8_t  core0_active;  // 1 if core-0 encoder thread is running
     uint8_t  chunk_kb;      // low nibble: datagram KiB, high nibble: selected Hz26TopSampler
 } Hz26TelemetryExt;
+HZ26_PACK_END
 
-typedef struct __attribute__((packed)) {
+HZ26_PACK_BEGIN
+typedef struct HZ26_PACKED {
     uint16_t magic;            // HZ26_DSP_PROBE_MAGIC (0x3641)
     uint8_t  mode;             // 0xFF = summary, 0..63 = 512B slice index
     uint8_t  bank;             // 0 = 0x1FF50000, 1 = 0x1FF70000
@@ -178,12 +199,14 @@ typedef struct __attribute__((packed)) {
     uint16_t slice_len;
     uint8_t  slice_data[512];
 } Hz26DspProbeReply;
+HZ26_PACK_END
 
 // Live stereo IMA-ADPCM audio packet (20B header + 1280B stereo ADPCM = 1300B every ~39.1 ms)
 #define HZ26_AUDIO_MAGIC        0x3642 // "B6" little-endian
 #define HZ26_AUDIO_FLAG_IMA     (1u << 0)
 
-typedef struct __attribute__((packed)) {
+HZ26_PACK_BEGIN
+typedef struct HZ26_PACKED {
     uint16_t magic;         // HZ26_AUDIO_MAGIC (0x3642)
     uint16_t seq;           // Monotonic sequence number
     uint16_t sample_rate;   // 32728 Hz native stereo (or 16364 Hz)
@@ -197,8 +220,17 @@ typedef struct __attribute__((packed)) {
     uint16_t dsp_offset;    // Locked byte offset inside 0x1FF50000 / 0x1FF70000
     uint16_t tap_drops;     // Cumulative Core-1 DSP tap skips / overflows
 } Hz26AudioHeader;
+HZ26_PACK_END
 
-#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#if defined(__cplusplus)
+static_assert(sizeof(Hz26ControlPacket) == 12, "Hz26ControlPacket must be 12 bytes");
+static_assert(sizeof(Hz26UdpHeader)     == 16, "Hz26UdpHeader must be 16 bytes");
+static_assert(sizeof(Hz26TileHeader)    == 4,  "Hz26TileHeader must be 4 bytes");
+static_assert(sizeof(Hz26Telemetry)     == 16, "Hz26Telemetry must be 16 bytes");
+static_assert(sizeof(Hz26TelemetryExt)  == 16, "Hz26TelemetryExt must be 16 bytes");
+static_assert(sizeof(Hz26DspProbeReply) == 636, "Hz26DspProbeReply must be 636 bytes");
+static_assert(sizeof(Hz26AudioHeader)   == 20, "Hz26AudioHeader must be 20 bytes");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(Hz26ControlPacket) == 12, "Hz26ControlPacket must be 12 bytes");
 _Static_assert(sizeof(Hz26UdpHeader)     == 16, "Hz26UdpHeader must be 16 bytes");
 _Static_assert(sizeof(Hz26TileHeader)    == 4,  "Hz26TileHeader must be 4 bytes");
