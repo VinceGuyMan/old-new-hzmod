@@ -4,7 +4,7 @@ import socket
 import struct
 import sys
 
-ip = sys.argv[1] if len(sys.argv) > 1 else "10.0.0.169"
+ip = sys.argv[1] if len(sys.argv) > 1 else "192.168.1.100"
 
 st = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 st.settimeout(2.0)

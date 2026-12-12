@@ -319,7 +319,9 @@ public final class HzStreamController: ObservableObject {
         var cadence = HzTopCadenceWindow()
     }
 
-    @Published public var hostIP: String = "10.0.0.169"
+    @Published public var hostIP: String = UserDefaults.standard.string(forKey: "hz.lastHostIP") ?? "192.168.1.100" {
+        didSet { UserDefaults.standard.set(hostIP, forKey: "hz.lastHostIP") }
+    }
     @Published public var protocolMode: HzProtocolMode = .hz2026UDP
     @Published public var qualityMode: HzQualityMode = .autoAdaptive
     @Published public var bottomMode: HzBottomMode = .smart

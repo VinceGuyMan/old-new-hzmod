@@ -19,7 +19,7 @@ swift test --package-path "$ROOT/macos-viewer"
 swift build --package-path "$ROOT/macos-viewer" -c release
 
 echo "=== [4/5] Packaging HorizonMac Live.app ==="
-APP_VERSION="$VERSION" "$ROOT/tools/package_macos_app.sh"
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}" APP_VERSION="$VERSION" "$ROOT/tools/package_macos_app.sh"
 
 echo "=== [5/5] Assembling Release Bundle: $REL_DIR ==="
 rm -rf "$REL_DIR"

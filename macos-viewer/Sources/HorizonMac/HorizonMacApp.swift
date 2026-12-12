@@ -185,7 +185,7 @@ struct MainView: View {
                 .fill((controller.stats.fpsTop > 0 || controller.stats.fpsBot > 0) ? Color.green : (controller.isConnected ? Color.cyan : Color.gray))
                 .frame(width: 8, height: 8)
 
-            TextField("10.0.0.169", text: $controller.hostIP)
+            TextField("192.168.1.100", text: $controller.hostIP)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 112)
                 .disabled(controller.isConnected)
@@ -909,7 +909,7 @@ enum HorizonMacEntry {
                 fputs("ERROR: --config requires a matrix label.\n", stderr)
                 Foundation.exit(2)
             }
-            let ip = argVal("--ip") ?? "10.0.0.169"
+            let ip = argVal("--ip") ?? "192.168.1.100"
             let port = UInt16(argVal("--port") ?? "") ?? HzConstants.defaultUdpPort
             let secs = Double(argVal("--seconds") ?? "") ?? 4.0
             let quick = args.contains("--quick")

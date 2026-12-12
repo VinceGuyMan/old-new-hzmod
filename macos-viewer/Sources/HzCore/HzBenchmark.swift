@@ -69,7 +69,8 @@ public struct HzBenchmarkReport: Sendable {
 }
 
 public enum HzBenchmarkRunner {
-    public static let defaultBenchDir = "/Users/homebase/.gemini/antigravity/scratch/hzmod-2026/build/bench"
+    public static let defaultBenchDir = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/HorizonMac/bench").path
 
     private static func percentile(_ sorted: [Double], _ pct: Double) -> Double {
         guard !sorted.isEmpty else { return 0 }

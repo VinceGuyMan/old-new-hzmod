@@ -230,7 +230,7 @@ def run_config(ip: str, port: int, seconds: float, cfg: dict, is_first: bool):
 
 def main():
     ap = argparse.ArgumentParser(description="Benchmark HzMod 2026 configurations on Old 3DS")
-    ap.add_argument("--ip", default="10.0.0.169")
+    ap.add_argument("--ip", default="192.168.1.100")
     ap.add_argument("--port", type=int, default=6465)
     ap.add_argument("--seconds", type=float, default=10.0)
     ap.add_argument("--matrix", choices=["default", "quick"], default=None)
