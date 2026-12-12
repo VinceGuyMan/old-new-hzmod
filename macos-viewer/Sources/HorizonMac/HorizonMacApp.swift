@@ -10,6 +10,86 @@ enum HzLayoutMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum HzBackdropStyle: String, CaseIterable, Identifiable {
+    case midnightGrid = "Midnight Grid"
+    case cobaltHorizon = "Cobalt Horizon"
+    case obsidian = "Obsidian"
+    case pureBlack = "Pure Black"
+    var id: String { rawValue }
+}
+
+private struct ViewportBackdropView: View {
+    let style: HzBackdropStyle
+    let isHimem: Bool
+
+    var body: some View {
+        switch style {
+        case .pureBlack:
+            Color.black
+        case .obsidian:
+            Color(red: 0.06, green: 0.07, blue: 0.09)
+        case .cobaltHorizon:
+            ZStack {
+                LinearGradient(
+                    colors: isHimem
+                        ? [Color(red: 0.10, green: 0.06, blue: 0.05), Color(red: 0.04, green: 0.05, blue: 0.14)]
+                        : [Color(red: 0.03, green: 0.07, blue: 0.24), Color(red: 0.02, green: 0.04, blue: 0.11)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                RadialGradient(
+                    colors: [
+                        (isHimem ? Color.orange : Color(red: 0.12, green: 0.45, blue: 1.0)).opacity(0.22),
+                        Color.clear
+                    ],
+                    center: .center,
+                    startRadius: 20,
+                    endRadius: 420
+                )
+            }
+        case .midnightGrid:
+            ZStack {
+                LinearGradient(
+                    colors: isHimem
+                        ? [Color(red: 0.08, green: 0.06, blue: 0.12), Color(red: 0.12, green: 0.08, blue: 0.10)]
+                        : [Color(red: 0.02, green: 0.045, blue: 0.17), Color(red: 0.045, green: 0.095, blue: 0.29)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                Canvas { ctx, size in
+                    let step: CGFloat = 32
+                    var path = Path()
+                    var x: CGFloat = 0
+                    while x <= size.width {
+                        path.move(to: CGPoint(x: x, y: 0))
+                        path.addLine(to: CGPoint(x: x, y: size.height))
+                        x += step
+                    }
+                    var y: CGFloat = 0
+                    while y <= size.height {
+                        path.move(to: CGPoint(x: 0, y: y))
+                        path.addLine(to: CGPoint(x: size.width, y: y))
+                        y += step
+                    }
+                    let lineColor = isHimem
+                        ? Color(red: 1.0, green: 0.72, blue: 0.25).opacity(0.08)
+                        : Color(red: 0.25, green: 0.56, blue: 1.0).opacity(0.09)
+                    ctx.stroke(path, with: .color(lineColor), lineWidth: 1)
+                }
+                RadialGradient(
+                    colors: [
+                        (isHimem ? Color.orange : Color(red: 0.45, green: 0.96, blue: 0.66)).opacity(0.11),
+                        Color.clear
+                    ],
+                    center: .center,
+                    startRadius: 10,
+                    endRadius: 360
+                )
+            }
+        }
+    }
+}
+
 private struct PanelCard<Content: View>: View {
     let title: String
     @ViewBuilder let content: Content
@@ -39,10 +119,15 @@ struct MainView: View {
     @ObservedObject var audio: HzAudioMonitor
     @State private var layoutMode: HzLayoutMode = .stacked
     @State private var shaderStyle: HzShaderStyle = .metalfx
+    @AppStorage("hz.backdropStyle") private var backdropStyleRaw: String = HzBackdropStyle.midnightGrid.rawValue
     @State private var showControlsPanel: Bool = true
     @State private var showStatsPanel: Bool = true
     @State private var saveToast: String?
     @Environment(\.openWindow) private var openWindow
+
+    private var backdropStyle: HzBackdropStyle {
+        HzBackdropStyle(rawValue: backdropStyleRaw) ?? .midnightGrid
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -261,6 +346,14 @@ struct MainView: View {
                     labeledPicker("Upscaler") {
                         Picker("", selection: $shaderStyle) {
                             ForEach(HzShaderStyle.allCases) { s in Text(s.label).tag(s) }
+                        }
+                        .labelsHidden()
+                        .controlSize(.small)
+                    }
+
+                    labeledPicker("Backdrop") {
+                        Picker("", selection: $backdropStyleRaw) {
+                            ForEach(HzBackdropStyle.allCases) { b in Text(b.rawValue).tag(b.rawValue) }
                         }
                         .labelsHidden()
                         .controlSize(.small)
@@ -493,60 +586,64 @@ struct MainView: View {
     @ViewBuilder
     private var viewport: some View {
         GeometryReader { geo in
-            Group {
-                switch layoutMode {
-                case .topOnly:
-                    MetalScreenView(
-                        store: controller.framebuffer, isBottom: false, shaderStyle: shaderStyle,
-                        temporalClean: controller.temporalCleanEnabled, frameGen: controller.frameGenEnabled,
-                        textDeband: controller.textDebandEnabled
-                    )
-                    .aspectRatio(400.0 / 240.0, contentMode: .fit)
-                case .bottomOnly:
-                    MetalScreenView(
-                        store: controller.framebuffer, isBottom: true, shaderStyle: shaderStyle,
-                        temporalClean: controller.temporalCleanEnabled, frameGen: controller.frameGenEnabled,
-                        textDeband: controller.textDebandEnabled
-                    )
-                    .aspectRatio(320.0 / 240.0, contentMode: .fit)
-                case .stacked:
-                    VStack(spacing: 8) {
-                        MetalScreenView(
-                            store: controller.framebuffer, isBottom: false, shaderStyle: shaderStyle,
-                            temporalClean: controller.temporalCleanEnabled, frameGen: controller.frameGenEnabled,
-                            textDeband: controller.textDebandEnabled
-                        )
-                        .aspectRatio(400.0 / 240.0, contentMode: .fit)
-                        if controller.includeBottomScreen {
-                            MetalScreenView(
-                                store: controller.framebuffer, isBottom: true, shaderStyle: shaderStyle,
-                                temporalClean: controller.temporalCleanEnabled, frameGen: controller.frameGenEnabled,
-                                textDeband: controller.textDebandEnabled
-                            )
+            ZStack {
+                ViewportBackdropView(style: backdropStyle, isHimem: controller.stats.isHimem)
+                    .ignoresSafeArea()
+
+                Group {
+                    switch layoutMode {
+                    case .topOnly:
+                        framedScreen(isBottom: false)
+                            .aspectRatio(400.0 / 240.0, contentMode: .fit)
+                    case .bottomOnly:
+                        framedScreen(isBottom: true)
                             .aspectRatio(320.0 / 240.0, contentMode: .fit)
+                    case .stacked:
+                        VStack(spacing: 8) {
+                            framedScreen(isBottom: false)
+                                .aspectRatio(400.0 / 240.0, contentMode: .fit)
+                            if controller.includeBottomScreen {
+                                framedScreen(isBottom: true)
+                                    .aspectRatio(320.0 / 240.0, contentMode: .fit)
+                            }
                         }
-                    }
-                case .sideBySide:
-                    HStack(spacing: 10) {
-                        MetalScreenView(
-                            store: controller.framebuffer, isBottom: false, shaderStyle: shaderStyle,
-                            temporalClean: controller.temporalCleanEnabled, frameGen: controller.frameGenEnabled,
-                            textDeband: controller.textDebandEnabled
-                        )
-                        .aspectRatio(400.0 / 240.0, contentMode: .fit)
-                        if controller.includeBottomScreen {
-                            MetalScreenView(
-                                store: controller.framebuffer, isBottom: true, shaderStyle: shaderStyle,
-                                temporalClean: controller.temporalCleanEnabled, frameGen: controller.frameGenEnabled,
-                                textDeband: controller.textDebandEnabled
-                            )
-                            .aspectRatio(320.0 / 240.0, contentMode: .fit)
+                    case .sideBySide:
+                        HStack(spacing: 10) {
+                            framedScreen(isBottom: false)
+                                .aspectRatio(400.0 / 240.0, contentMode: .fit)
+                            if controller.includeBottomScreen {
+                                framedScreen(isBottom: true)
+                                    .aspectRatio(320.0 / 240.0, contentMode: .fit)
+                            }
                         }
                     }
                 }
+                .frame(maxWidth: geo.size.width, maxHeight: geo.size.height)
+                .padding(12)
             }
-            .frame(maxWidth: geo.size.width, maxHeight: geo.size.height)
-            .padding(10)
+        }
+    }
+
+    @ViewBuilder
+    private func framedScreen(isBottom: Bool) -> some View {
+        let base = MetalScreenView(
+            store: controller.framebuffer, isBottom: isBottom, shaderStyle: shaderStyle,
+            temporalClean: controller.temporalCleanEnabled, frameGen: controller.frameGenEnabled,
+            textDeband: controller.textDebandEnabled
+        )
+        if backdropStyle == .pureBlack {
+            base
+        } else {
+            let rim = controller.stats.isHimem
+                ? Color.orange.opacity(0.32)
+                : Color(red: 0.45, green: 0.96, blue: 0.66).opacity(0.24)
+            base
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(rim, lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.55), radius: 10, x: 0, y: 4)
         }
     }
 

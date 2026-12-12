@@ -4,7 +4,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 BIN="$ROOT/macos-viewer/.build/release/HorizonMac"
 APP_NAME="${APP_NAME:-HorizonMac Live}"
 BUNDLE_ID="${BUNDLE_ID:-org.oldnewhzmod.horizonmac}"
-APP_VERSION="${APP_VERSION:-2.6.2}"
+APP_VERSION="${APP_VERSION:-2.7.6}"
 APP="$ROOT/build/${APP_NAME}.app"
 
 if [ ! -x "$BIN" ]; then
@@ -16,6 +16,11 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/HorizonMac"
 chmod +x "$APP/Contents/MacOS/HorizonMac"
+
+ICON_SRC="$ROOT/macos-viewer/Assets/AppIcon.icns"
+if [ -f "$ICON_SRC" ]; then
+    cp "$ICON_SRC" "$APP/Contents/Resources/AppIcon.icns"
+fi
 
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -34,6 +39,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <string>${APP_VERSION}</string>
     <key>CFBundleExecutable</key>
     <string>HorizonMac</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>LSMinimumSystemVersion</key>

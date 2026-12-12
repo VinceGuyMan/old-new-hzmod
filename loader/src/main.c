@@ -13,22 +13,64 @@
 #include <3ds/services/ns.h>
 #include <string.h>
 
-// 3DS Top Screen BGR8 (400x240 column-major, pixel (lx, ly) at (lx * 240 + (239 - ly)) * 3)
-static void fb_clear(u8 *fb, u8 r, u8 g, u8 b) {
-    for (int lx = 0; lx < 400; lx++) {
+// 3DS Framebuffer BGR8 column-major helper (height is always 240; width is 400 top / 320 bottom).
+static inline void fb_pixel(u8 *fb, int sw, int lx, int ly, u8 r, u8 g, u8 b) {
+    if (lx < 0 || lx >= sw || ly < 0 || ly >= 240) return;
+    u8 *p = fb + (lx * 240 + (239 - ly)) * 3;
+    p[0] = b;
+    p[1] = g;
+    p[2] = r;
+}
+
+static void fb_backdrop(u8 *fb, int sw, int himem) {
+    // Deep midnight navy gradient with subtle oscilloscope grid + outer brand frame
+    u8 r0 = himem ? 16 : 5;
+    u8 g0 = himem ? 12 : 11;
+    u8 b0 = himem ? 24 : 44;
+    u8 r1 = himem ? 30 : 11;
+    u8 g1 = himem ? 20 : 24;
+    u8 b1 = himem ? 34 : 78;
+
+    u8 fr = himem ? 245 : 38;
+    u8 fg = himem ? 172 : 112;
+    u8 fb_c = himem ? 44 : 255;
+
+    for (int lx = 0; lx < sw; lx++) {
         u8 *col = fb + lx * 240 * 3;
-        for (int y = 0; y < 240; y++) {
-            col[y * 3 + 0] = b;
-            col[y * 3 + 1] = g;
-            col[y * 3 + 2] = r;
+        int vgrid = ((lx % 24) == 0);
+        int is_xborder = (lx == 2 || lx == sw - 3);
+        for (int ly = 0; ly < 240; ly++) {
+            u8 r = (u8)(r0 + (((int)(r1 - r0) * ly) >> 8));
+            u8 g = (u8)(g0 + (((int)(g1 - g0) * ly) >> 8));
+            u8 b = (u8)(b0 + (((int)(b1 - b0) * ly) >> 8));
+
+            // Subtle grid overlay inside frame
+            if (lx > 4 && lx < sw - 5 && ly > 4 && ly < 235) {
+                if (vgrid || (ly % 24) == 0) {
+                    r = (u8)(r + (himem ? 10 : 6));
+                    g = (u8)(g + (himem ? 7 : 10));
+                    b = (u8)(b + (himem ? 4 : 18));
+                }
+            }
+
+            // Crisp 1px outer cobalt/amber frame inset by 2px
+            if ((is_xborder && ly >= 2 && ly <= 237) ||
+                ((ly == 2 || ly == 237) && lx >= 2 && lx <= sw - 3)) {
+                r = fr; g = fg; b = fb_c;
+            }
+
+            int p = (239 - ly) * 3;
+            col[p + 0] = b;
+            col[p + 1] = g;
+            col[p + 2] = r;
         }
     }
 }
 
-static void fb_rect(u8 *fb, int x, int y, int w, int h, u8 r, u8 g, u8 b) {
+static void fb_rect(u8 *fb, int sw, int x, int y, int w, int h, u8 r, u8 g, u8 b) {
     int x0 = x < 0 ? 0 : x;
     int y0 = y < 0 ? 0 : y;
-    int x1 = (x + w > 400) ? 400 : (x + w);
+    int x1 = (x + w > sw) ? sw : (x + w);
     int y1 = (y + h > 240) ? 240 : (y + h);
     for (int lx = x0; lx < x1; lx++) {
         u8 *col = fb + lx * 240 * 3;
@@ -41,11 +83,27 @@ static void fb_rect(u8 *fb, int x, int y, int w, int h, u8 r, u8 g, u8 b) {
     }
 }
 
-static void fb_char(u8 *fb, int x, int y, char ch, u8 r, u8 g, u8 b) {
+static void fb_card(u8 *fb, int sw, int x, int y, int w, int h,
+                    u8 bg_r, u8 bg_g, u8 bg_b,
+                    u8 ac_r, u8 ac_g, u8 ac_b) {
+    // Subtle 2px drop shadow
+    fb_rect(fb, sw, x + 2, y + 2, w, h, 3, 6, 18);
+    // Card fill
+    fb_rect(fb, sw, x, y, w, h, bg_r, bg_g, bg_b);
+    // Top & bottom subtle rim
+    fb_rect(fb, sw, x, y, w, 1, (u8)(bg_r + 22), (u8)(bg_g + 26), (u8)(bg_b + 36));
+    fb_rect(fb, sw, x, y + h - 1, w, 1, (u8)(bg_r / 2), (u8)(bg_g / 2), (u8)(bg_b / 2));
+    // Left accent bar
+    fb_rect(fb, sw, x, y, 4, h, ac_r, ac_g, ac_b);
+    // Right subtle border
+    fb_rect(fb, sw, x + w - 1, y, 1, h, (u8)(bg_r + 16), (u8)(bg_g + 20), (u8)(bg_b + 28));
+}
+
+static void fb_char(u8 *fb, int sw, int x, int y, char ch, u8 r, u8 g, u8 b) {
     const uint8_t *glyph = &s_font8x8[((uint8_t)ch) * 8];
     for (int dx = 0; dx < 8; dx++) {
         int lx = x + dx;
-        if (lx < 0 || lx >= 400) continue;
+        if (lx < 0 || lx >= sw) continue;
         u8 mask = (u8)(0x80u >> dx);
         u8 *col = fb + lx * 240 * 3;
         for (int dy = 0; dy < 8; dy++) {
@@ -61,14 +119,14 @@ static void fb_char(u8 *fb, int x, int y, char ch, u8 r, u8 g, u8 b) {
     }
 }
 
-static void fb_text(u8 *fb, int x, int y, const char *s, u8 r, u8 g, u8 b) {
+static void fb_text(u8 *fb, int sw, int x, int y, const char *s, u8 r, u8 g, u8 b) {
     while (*s) {
-        fb_char(fb, x, y, *s++, r, g, b);
+        fb_char(fb, sw, x, y, *s++, r, g, b);
         x += 8;
     }
 }
 
-static void fb_hex(u8 *fb, int x, int y, u32 val, u8 r, u8 g, u8 b) {
+static void fb_hex(u8 *fb, int sw, int x, int y, u32 val, u8 r, u8 g, u8 b) {
     char buf[11];
     buf[0] = '0'; buf[1] = 'x';
     for (int i = 0; i < 8; i++) {
@@ -76,71 +134,179 @@ static void fb_hex(u8 *fb, int x, int y, u32 val, u8 r, u8 g, u8 b) {
         buf[2 + i] = (char)(nib < 10 ? ('0' + nib) : ('A' + nib - 10));
     }
     buf[10] = '\0';
-    fb_text(fb, x, y, buf, r, g, b);
+    fb_text(fb, sw, x, y, buf, r, g, b);
 }
 
-static void flush_frame(void) {
-    gfxFlushBuffers();
-    gfxSwapBuffers();
-    gspWaitForVBlank();
+// 32-step sine table scaled to [-8, +8] for crisp header oscilloscope wave
+static const int8_t s_sine32[32] = {
+    0, 2, 3, 5, 6, 7, 8, 8, 8, 8, 8, 7, 6, 5, 3, 2,
+    0, -2, -3, -5, -6, -7, -8, -8, -8, -8, -8, -7, -6, -5, -3, -2
+};
+
+static void fb_wave(u8 *fb, int sw, int x0, int y_mid, int w, int phase, u8 r, u8 g, u8 b) {
+    for (int i = 0; i < w; i++) {
+        int dy = s_sine32[(i + phase) & 31];
+        int lx = x0 + i;
+        int ly = y_mid - dy;
+        fb_pixel(fb, sw, lx, ly - 1, (u8)(r / 3), (u8)(g / 2), (u8)(b / 2));
+        fb_pixel(fb, sw, lx, ly,     r, g, b);
+        fb_pixel(fb, sw, lx, ly + 1, r, g, b);
+        fb_pixel(fb, sw, lx, ly + 2, (u8)(r / 3), (u8)(g / 2), (u8)(b / 2));
+    }
+}
+
+static void animate_header_wave(int himem, int phase) {
+    u8 *fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
+    if (!fb) return;
+    if (himem) {
+        fb_rect(fb, 400, 298, 7, 92, 22, 38, 26, 12);
+        fb_wave(fb, 400, 300, 18, 86, phase, 255, 212, 96);
+    } else {
+        fb_rect(fb, 400, 298, 7, 92, 22, 12, 34, 98);
+        fb_wave(fb, 400, 300, 18, 86, phase, 122, 248, 168);
+    }
+}
+
+static volatile int s_needs_redraw = 1;
+static aptHookCookie s_apt_hook;
+
+static void loader_apt_hook(APT_HookType hook, void *param) {
+    (void)param;
+    if (hook == APTHOOK_ONRESTORE || hook == APTHOOK_ONWAKEUP) {
+        s_needs_redraw = 1;
+    }
+}
+
+static void render_bottom_backdrop(int himem) {
+    u8 *fb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
+    if (!fb) return;
+
+    fb_backdrop(fb, 320, himem);
+
+    // Subtle decorative 6-tile Old "New" HzMod emblem in top-right of bottom screen
+    u8 tr = himem ? 255 : 118;
+    u8 tg = himem ? 204 : 246;
+    u8 tb = himem ? 92  : 164;
+    for (int row = 0; row < 2; row++) {
+        for (int col = 0; col < 3; col++) {
+            fb_rect(fb, 320, 232 + col * 24, 14 + row * 18, 20, 14, tr, tg, tb);
+        }
+    }
+
+    // Left title + LED Status Key card
+    fb_text(fb, 320, 14, 14, "OLD 'NEW' HZMOD", 245, 250, 255);
+    fb_text(fb, 320, 14, 26, himem ? "HIMEM 80 MB MODE" : "WIRELESS 3DS v2.6", tr, tg, tb);
+    fb_text(fb, 320, 14, 40, "UDP 6465 + Wi-Fi Audio", 150, 178, 218);
+
+    // LED Status Key
+    fb_card(fb, 320, 12, 58, 296, 56, 12, 20, 48, 42, 128, 255);
+    fb_text(fb, 320, 22, 64, "NOTIFICATION LED KEY", 170, 202, 245);
+    fb_rect(fb, 320, 22, 79, 8, 8, 60, 245, 140);
+    fb_text(fb, 320, 36, 79, "GREEN  Ready / Idle", 220, 236, 248);
+    fb_rect(fb, 320, 174, 79, 8, 8, 40, 140, 255);
+    fb_text(fb, 320, 188, 79, "BLUE   Stream/HI", 220, 236, 248);
+    fb_rect(fb, 320, 22, 95, 8, 8, 255, 160, 40);
+    fb_text(fb, 320, 36, 95, "AMBER  Reboot/Audio", 220, 236, 248);
+    fb_rect(fb, 320, 174, 95, 8, 8, 255, 72, 72);
+    fb_text(fb, 320, 188, 95, "RED    Error", 220, 236, 248);
+
+    // Interactive Touch Action Buttons
+    if (himem) {
+        fb_card(fb, 320, 12, 126, 296, 44, 16, 36, 62, 64, 180, 255);
+        fb_text(fb, 320, 24, 134, "TAP: START HZMOD NOW [SELECT]", 245, 250, 255);
+        fb_text(fb, 320, 24, 150, "Or press HOME & launch HIMEM game", 150, 220, 255);
+
+        fb_card(fb, 320, 12, 180, 296, 44, 42, 22, 28, 255, 118, 118);
+        fb_text(fb, 320, 24, 188, "TAP: STANDARD 64 MB REBOOT [B]", 255, 210, 210);
+        fb_text(fb, 320, 24, 204, "Returns to normal 64 MB games", 210, 185, 195);
+    } else {
+        // 2x2 Touch Grid matching A / X / Y / B
+        fb_card(fb, 320, 12, 124, 144, 48, 14, 42, 38, 118, 246, 164);
+        fb_text(fb, 320, 22, 134, "[A] START", 130, 255, 180);
+        fb_text(fb, 320, 22, 150, "Standard 64MB", 220, 238, 245);
+
+        fb_card(fb, 320, 164, 124, 144, 48, 46, 34, 18, 255, 190, 64);
+        fb_text(fb, 320, 174, 134, "[X] HIMEM", 255, 212, 102);
+        fb_text(fb, 320, 174, 150, "80MB Reboot", 238, 228, 206);
+
+        fb_card(fb, 320, 12, 180, 144, 46, 32, 22, 54, 210, 145, 255);
+        fb_text(fb, 320, 22, 190, "[Y] STOP", 230, 178, 255);
+        fb_text(fb, 320, 22, 206, "Kill Sysmod", 205, 198, 226);
+
+        fb_card(fb, 320, 164, 180, 144, 46, 22, 28, 46, 140, 175, 225);
+        fb_text(fb, 320, 174, 190, "[B] EXIT", 215, 228, 245);
+        fb_text(fb, 320, 174, 206, "HOME Menu", 175, 192, 215);
+    }
 }
 
 static void render_himem_screen(void) {
     u8 *fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
     if (!fb) return;
 
-    fb_clear(fb, 14, 18, 26);
-    fb_rect(fb, 0, 0, 400, 28, 12, 68, 128);
-    fb_text(fb, 14, 10, "HzLoad 2026  -  EXTENDED HIMEM (80 MB) READY", 255, 255, 255);
+    fb_backdrop(fb, 400, 1);
+    fb_rect(fb, 400, 3, 3, 394, 30, 38, 26, 12);
+    fb_rect(fb, 400, 3, 33, 394, 2, 248, 178, 48);
+    fb_text(fb, 400, 14, 13, "OLD 'NEW' HZMOD  -  HIMEM 80 MB", 255, 245, 220);
+    fb_wave(fb, 400, 300, 18, 86, 0, 255, 212, 96);
 
-    fb_text(fb, 14, 38, "Old 3DS FIRM is now in 80 MB Extended Memory mode.", 120, 230, 255);
-    fb_text(fb, 14, 52, "Notification LED = BLUE", 140, 190, 255);
+    fb_text(fb, 400, 14, 42, "Old 3DS FIRM is now in 80 MB Extended Memory mode.", 255, 226, 140);
+    fb_text(fb, 400, 14, 56, "Notification LED = BLUE", 140, 204, 255);
 
-    fb_rect(fb, 12, 70, 376, 62, 22, 32, 46);
-    fb_text(fb, 20, 78,  "Launch ONLY Extended-Memory games in this mode:", 100, 255, 160);
-    fb_text(fb, 24, 92,  "* Pokemon Sun / Moon / Ultra Sun / Ultra Moon", 230, 238, 248);
-    fb_text(fb, 24, 104, "* Super Smash Bros. for 3DS", 230, 238, 248);
-    fb_text(fb, 24, 116, "* Monster Hunter 4 Ultimate / XX / Generations", 230, 238, 248);
+    fb_card(fb, 400, 12, 72, 376, 62, 24, 28, 48, 118, 246, 164);
+    fb_text(fb, 400, 22, 80,  "Launch ONLY Extended-Memory games in this mode:", 122, 248, 168);
+    fb_text(fb, 400, 26, 94,  "* Pokemon Sun / Moon / Ultra Sun / Ultra Moon", 232, 240, 250);
+    fb_text(fb, 400, 26, 106, "* Super Smash Bros. for 3DS", 232, 240, 250);
+    fb_text(fb, 400, 26, 118, "* Monster Hunter 4 Ultimate / XX / Generations", 232, 240, 250);
 
-    fb_text(fb, 14, 142, "TIP (Pokemon Sun): Local wireless pauses Wi-Fi.", 255, 210, 90);
-    fb_text(fb, 14, 154, "Use Festival Plaza -> Wi-Fi icon -> Internet.", 210, 218, 228);
+    fb_text(fb, 400, 14, 143, "TIP (Pokemon Sun): Local wireless pauses Wi-Fi.", 255, 210, 90);
+    fb_text(fb, 400, 14, 155, "Use Festival Plaza -> Wi-Fi icon -> Internet.", 210, 220, 236);
 
-    fb_rect(fb, 12, 174, 376, 54, 24, 28, 38);
-    fb_text(fb, 20, 182, "[HOME]   Press HOME & launch your HIMEM game!", 255, 255, 255);
-    fb_text(fb, 20, 196, "[SELECT] Start HzMod2026 immediately", 160, 230, 255);
-    fb_text(fb, 20, 210, "[B]      Reboot back to Standard 64 MB Mode", 255, 160, 160);
+    fb_card(fb, 400, 12, 174, 376, 54, 16, 24, 52, 248, 178, 48);
+    fb_text(fb, 400, 22, 182, "[HOME]   Press HOME & launch your HIMEM game!", 255, 255, 255);
+    fb_text(fb, 400, 22, 196, "[SELECT] Start HzMod2026 immediately", 150, 232, 255);
+    fb_text(fb, 400, 22, 210, "[B]      Reboot back to Standard 64 MB Mode", 255, 165, 165);
+
+    render_bottom_backdrop(1);
 }
 
 static void render_standard_menu(u32 appmemtype, int has_err, Result err_rc) {
     u8 *fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
     if (!fb) return;
 
-    fb_clear(fb, 14, 18, 26);
-    fb_rect(fb, 0, 0, 400, 28, 12, 92, 116);
-    fb_text(fb, 14, 10, "HzLoad 2026  -  Unified Stream Launcher", 255, 255, 255);
+    fb_backdrop(fb, 400, 0);
+    fb_rect(fb, 400, 3, 3, 394, 30, 12, 34, 98);
+    fb_rect(fb, 400, 3, 33, 394, 2, 118, 246, 164);
+    fb_text(fb, 400, 14, 13, "OLD 'NEW' HZMOD  -  STREAM LOADER", 255, 255, 255);
+    fb_wave(fb, 400, 300, 18, 86, 0, 122, 248, 168);
 
-    fb_text(fb, 14, 38, "Active Memory Mode: Standard 64 MB  MEM=", 170, 190, 210);
-    fb_char(fb, 342, 38, (char)('0' + (appmemtype & 7u)), 120, 240, 255);
+    fb_text(fb, 400, 14, 41, "Active Memory Mode: Standard 64 MB   MEM=", 172, 196, 228);
+    fb_char(fb, 400, 346, 41, (char)('0' + (appmemtype & 7u)), 122, 248, 168);
 
-    fb_rect(fb, 12, 56, 376, 44, 22, 42, 34);
-    fb_text(fb, 20, 64, "[A] Standard Mode (64 MB)  - Normal Games", 110, 255, 165);
-    fb_text(fb, 28, 78, "HOME Menu, MGS3D, Zelda, Mario, Kirby, RPGs", 215, 228, 238);
+    fb_card(fb, 400, 12, 57, 376, 44, 14, 38, 46, 118, 246, 164);
+    fb_text(fb, 400, 22, 65, "[A] Standard Mode (64 MB)  - Normal Games", 122, 248, 168);
+    fb_text(fb, 400, 30, 80, "HOME Menu, MGS3D, Zelda, Mario, Kirby, RPGs", 220, 232, 246);
 
-    fb_rect(fb, 12, 108, 376, 52, 44, 34, 20);
-    fb_text(fb, 20, 116, "[X] Extended HIMEM Mode (80 MB) - Reboot", 255, 210, 95);
-    fb_text(fb, 28, 130, "Pokemon Sun/Moon/USUM, Smash Bros, MH4U/XX", 225, 230, 238);
-    fb_text(fb, 28, 142, "(Do NOT launch MGS3D or 64MB games in HIMEM!)", 255, 150, 130);
+    fb_card(fb, 400, 12, 109, 376, 52, 38, 30, 24, 255, 190, 64);
+    fb_text(fb, 400, 22, 117, "[X] Extended HIMEM Mode (80 MB) - Reboot", 255, 212, 102);
+    fb_text(fb, 400, 30, 131, "Pokemon Sun/Moon/USUM, Smash Bros, MH4U/XX", 230, 234, 244);
+    fb_text(fb, 400, 30, 144, "(Do NOT launch MGS3D or 64MB games in HIMEM!)", 255, 152, 132);
 
-    fb_rect(fb, 12, 168, 376, 44, 26, 26, 38);
-    fb_text(fb, 20, 176, "[Y] Stop HzMod 2026 Sysmodule", 230, 160, 255);
-    fb_text(fb, 20, 192, "[B] Exit to HOME Menu", 190, 200, 215);
+    fb_card(fb, 400, 12, 169, 376, 44, 22, 24, 48, 200, 140, 255);
+    fb_text(fb, 400, 22, 177, "[Y] Stop HzMod 2026 Sysmodule", 230, 172, 255);
+    fb_text(fb, 400, 22, 193, "[B] Exit to HOME Menu  (or tap bottom screen)", 190, 206, 228);
 
     if (has_err) {
-        fb_rect(fb, 12, 216, 376, 20, 80, 20, 20);
-        fb_text(fb, 18, 222, "HIMEM reboot failed rc=", 255, 220, 220);
-        fb_hex(fb, 202, 222, (u32)err_rc, 255, 255, 255);
-        fb_text(fb, 290, 222, "Use HI CIA", 255, 220, 140);
+        fb_card(fb, 400, 12, 216, 376, 19, 80, 20, 24, 255, 90, 90);
+        fb_text(fb, 400, 20, 222, "HIMEM reboot failed rc=", 255, 220, 220);
+        fb_hex(fb, 400, 204, 222, (u32)err_rc, 255, 255, 255);
+        fb_text(fb, 400, 292, 222, "Use HI CIA", 255, 220, 140);
     }
+
+    render_bottom_backdrop(0);
+}
+
+static inline int touch_in(const touchPosition *t, int x, int y, int w, int h) {
+    return (t->px >= x && t->px < (x + w) && t->py >= y && t->py < (y + h));
 }
 
 int main(void) {
@@ -151,6 +317,9 @@ int main(void) {
     hz_led_init();
 
     gfxInitDefault();
+    gfxSetDoubleBuffering(GFX_TOP, false);
+    gfxSetDoubleBuffering(GFX_BOTTOM, false);
+    aptHook(&s_apt_hook, loader_apt_hook, NULL);
     bool gfx_up = true;
 
     u32 appmemtype = *(volatile u32 *)0x1FF80030;
@@ -162,33 +331,43 @@ int main(void) {
 
     int launch_sysmodule = 0;
     int chainloading = 0;
+    int frame_tick = 0;
 
     if (in_himem_mode) {
         hz_led_solid(0x00, 0x60, 0xFF);
         srvPublishToSubscriber(0x204, 0);
         srvPublishToSubscriber(0x205, 0);
 
-        // Render twice across double-buffered swapchain, then periodically keep UI crisp
-        for (int p = 0; p < 2; p++) { render_himem_screen(); flush_frame(); }
+        s_needs_redraw = 1;
 
         while (aptMainLoop()) {
+            if (s_needs_redraw) {
+                s_needs_redraw = 0;
+                render_himem_screen();
+            } else {
+                animate_header_wave(1, (frame_tick >> 1) & 31);
+            }
+            gfxFlushBuffers();
+            gspWaitForVBlank();
+            frame_tick++;
+
             u32 kdown = 0;
+            touchPosition touch = {0, 0};
             if (hid_ok) {
                 hidScanInput();
                 kdown = hidKeysDown();
+                if (kdown & KEY_TOUCH) hidTouchRead(&touch);
             }
-            if (kdown & KEY_SELECT) {
+            if ((kdown & KEY_SELECT) || ((kdown & KEY_TOUCH) && touch_in(&touch, 12, 126, 296, 44))) {
                 launch_sysmodule = 1;
                 break;
             }
-            if (kdown & KEY_B) {
+            if ((kdown & KEY_B) || ((kdown & KEY_TOUCH) && touch_in(&touch, 12, 180, 296, 44))) {
                 hz_led_off();
                 aptSetChainloader(HZ26_LOADER_TID, 1);
                 chainloading = 1;
                 break;
             }
-            render_himem_screen();
-            flush_frame();
         }
         if (!chainloading && !aptMainLoop()) {
             launch_sysmodule = 1;
@@ -196,39 +375,51 @@ int main(void) {
     } else {
         int has_err = 0;
         Result err_rc = 0;
-        for (int p = 0; p < 2; p++) { render_standard_menu(appmemtype, has_err, err_rc); flush_frame(); }
+        s_needs_redraw = 1;
 
         while (aptMainLoop()) {
+            if (s_needs_redraw) {
+                s_needs_redraw = 0;
+                render_standard_menu(appmemtype, has_err, err_rc);
+            } else {
+                animate_header_wave(0, (frame_tick >> 1) & 31);
+            }
+            gfxFlushBuffers();
+            gspWaitForVBlank();
+            frame_tick++;
+
             u32 kdown = 0;
+            touchPosition touch = {0, 0};
             if (hid_ok) {
                 hidScanInput();
                 kdown = hidKeysDown();
+                if (kdown & KEY_TOUCH) hidTouchRead(&touch);
             }
 
-            if (kdown & KEY_A) {
+            if ((kdown & KEY_A) || ((kdown & KEY_TOUCH) && touch_in(&touch, 12, 124, 144, 48))) {
                 NS_TerminateProcessTID(HZ26_SYSMODULE_TID, 2000000000ULL);
                 launch_sysmodule = 1;
                 break;
             }
-            if (kdown & KEY_X) {
+            if ((kdown & KEY_X) || ((kdown & KEY_TOUCH) && touch_in(&touch, 164, 124, 144, 48))) {
                 NS_TerminateProcessTID(HZ26_SYSMODULE_TID, 2000000000ULL);
                 hz_led_solid(0xFF, 0x80, 0x00);
                 aptSetChainloader(HZ26_LOADER_HIMEM_TID, 1);
                 chainloading = 1;
                 break;
             }
-            if (kdown & KEY_Y) {
+            if ((kdown & KEY_Y) || ((kdown & KEY_TOUCH) && touch_in(&touch, 12, 180, 144, 46))) {
                 NS_TerminateProcessTID(HZ26_SYSMODULE_TID, 2000000000ULL);
                 hz_led_off();
                 break;
             }
-            if (kdown & KEY_B) {
+            if ((kdown & KEY_B) || ((kdown & KEY_TOUCH) && touch_in(&touch, 164, 180, 144, 46))) {
                 break;
             }
-            render_standard_menu(appmemtype, has_err, err_rc);
-            flush_frame();
         }
     }
+
+    aptUnhook(&s_apt_hook);
 
     if (gfx_up) {
         gfxExit();

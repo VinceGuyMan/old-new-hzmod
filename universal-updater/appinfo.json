@@ -1,0 +1,25 @@
+{
+  "title": "Old \"New\" HzMod",
+  "author": "Old New HzMod Contributors",
+  "description": "Modern wireless video + stereo audio streamer for Old 3DS / 2DS (Standard 64MB & HIMEM 80MB) with a native MetalFX macOS viewer.",
+  "systems": [
+    "3DS"
+  ],
+  "categories": [
+    "utility"
+  ],
+  "license": "gpl-3.0",
+  "github": "VinceGuyMan/<GITHUB_REPO>",
+  "icon": "https://raw.githubusercontent.com/VinceGuyMan/<GITHUB_REPO>/main/universal-updater/icon_48x48.png",
+  "downloads": {
+    "HzMod2026.cia (Required Sysmodule)": {
+      "file": "HzMod2026.cia"
+    },
+    "HzLoad2026.cia (Standard & Unified Launcher)": {
+      "file": "HzLoad2026.cia"
+    },
+    "HzLoad2026_HIMEM.cia (80MB Extended Memory Launcher)": {
+      "file": "HzLoad2026_HIMEM.cia"
+    }
+  }
+}
