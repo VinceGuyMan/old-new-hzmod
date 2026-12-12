@@ -1738,41 +1738,6 @@ static void stop_audio_thread(void) {
     for (uint32_t i = 0; i < AUD_SLOT_COUNT; i++) s_aud_slot_len[i] = 0;
 }
 
-// Pause capture/audio, close network sockets, turn LED off, and wait for wake (0x103).
-// Returns 1 if OS shutdown/FIRM-reboot (0x100/0x108) or exit combo arrived while asleep.
-static int handle_sleep_entry(Handle notif_sem, bool notif_ok) {
-    s_cfg_pending.streaming = 0;
-    s_client_sends_keepalive = 0;
-    s_last_ctrl_tick = 0;
-    __sync_synchronize();
-    stop_audio_thread();
-    stop_core0_thread();
-    if (s_ctrl_fd >= 0) { hz_soc_close(s_ctrl_fd); s_ctrl_fd = -1; }
-    if (s_tcp_fd >= 0)  { hz_soc_close(s_tcp_fd);  s_tcp_fd = -1; }
-    if (s_udp_fd >= 0)  { hz_soc_close(s_udp_fd);  s_udp_fd = -1; }
-    hz_led_off();
-
-    while (1) {
-        if ((hz_read_pad_direct() & (HZ_KEY_START | HZ_KEY_SELECT)) == (HZ_KEY_START | HZ_KEY_SELECT)) {
-            return 1;
-        }
-        if (notif_ok && svcWaitSynchronization(notif_sem, 250000000LL) == 0) {
-            u32 nid = 0;
-            if (R_SUCCEEDED(srvReceiveNotification(&nid))) {
-                if (nid == 0x100 || nid == 0x108) return 1;
-                if (nid == 0x103) break;
-            }
-        } else if (!notif_ok) {
-            svcSleepThread(250000000LL);
-            break;
-        }
-    }
-
-    s_st.need_sock_reset = 1;
-    s_st.led_state = -1;
-    return 0;
-}
-
 int main(void) {
     memset(&s_st, 0, sizeof(s_st));
     memset((void *)&s_cfg_pending, 0, sizeof(s_cfg_pending));
@@ -1797,14 +1762,12 @@ int main(void) {
 
     srvInit();
     Handle notif_sem = 0;
-    bool sub_100 = false, sub_101 = false, sub_102 = false, sub_103 = false, sub_108 = false;
+    bool sub_100 = false, sub_106 = false, sub_108 = false;
     bool notif_ok = R_SUCCEEDED(srvEnableNotification(&notif_sem));
     if (notif_ok) {
         sub_100 = R_SUCCEEDED(srvSubscribe(0x100));
-        sub_101 = R_SUCCEEDED(srvSubscribe(0x101));
-        sub_102 = R_SUCCEEDED(srvSubscribe(0x102));
-        sub_103 = R_SUCCEEDED(srvSubscribe(0x103));
-        sub_108 = R_SUCCEEDED(srvSubscribe(0x108));
+        sub_106 = R_SUCCEEDED(srvSubscribe(0x106)); // PTMNOTIFID_FULLY_AWAKE (no ACK required)
+        sub_108 = R_SUCCEEDED(srvSubscribe(0x108)); // PTMNOTIFID_SHUTDOWN (no ACK required)
     }
     hz_led_init();
     hz_led_solid(0xFF, 0xA0, 0x00); // Amber = initializing & waiting for Wi-Fi
@@ -1857,23 +1820,26 @@ int main(void) {
     uint32_t wifi_poll_ctr = 0;
 
     while (1) {
-        // 0. Graceful OS shutdown / FIRM-reboot (0x100/0x108) & Sleep/Wake guard (0x101/0x102/0x103)
-        if (notif_ok && svcWaitSynchronization(notif_sem, 0) == 0) {
+        // 0. Graceful OS shutdown / FIRM-reboot (0x100/0x108) & ACK-free wake recovery (0x106)
+        int should_exit = 0;
+        for (int ni = 0; ni < 4 && notif_ok && svcWaitSynchronization(notif_sem, 0) == 0; ni++) {
             u32 nid = 0;
-            if (R_SUCCEEDED(srvReceiveNotification(&nid))) {
-                if (nid == 0x100 || nid == 0x108) {
-                    hz_led_off();
-                    break;
-                }
-                if (nid == 0x101 || nid == 0x102) {
-                    if (handle_sleep_entry(notif_sem, notif_ok)) {
-                        hz_led_off();
-                        break;
-                    }
-                    continue;
-                }
+            if (R_FAILED(srvReceiveNotification(&nid))) break;
+            if (nid == 0x100 || nid == 0x108) {
+                hz_led_off();
+                should_exit = 1;
+                break;
+            }
+            if (nid == 0x106) {
+                s_cfg_pending.streaming = 0;
+                s_client_sends_keepalive = 0;
+                s_last_ctrl_tick = 0;
+                s_st.fg_pid = 0;
+                s_st.need_sock_reset = 1;
+                s_st.led_state = -1;
             }
         }
+        if (should_exit) break;
 
         // 0b. Stale-client keepalive watchdog (for PING-capable viewers; stop if silent >10s)
         if (s_cfg_pending.streaming && s_client_sends_keepalive && s_last_ctrl_tick != 0 &&
@@ -2013,9 +1979,7 @@ net_cleanup:
 cleanup:
     if (notif_ok) {
         if (sub_108) srvUnsubscribe(0x108);
-        if (sub_103) srvUnsubscribe(0x103);
-        if (sub_102) srvUnsubscribe(0x102);
-        if (sub_101) srvUnsubscribe(0x101);
+        if (sub_106) srvUnsubscribe(0x106);
         if (sub_100) srvUnsubscribe(0x100);
         svcCloseHandle(notif_sem);
     }
