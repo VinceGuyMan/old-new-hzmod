@@ -315,8 +315,11 @@ void HzNetClient::workerLoop(HzStreamConfig cfg) {
         }
 
         const auto now = Clock::now();
-        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastKeepalive).count() >= 1500) {
-            sendControl(HZ26_CTRL_CMD_START_UDP, cfg, localPort, static_cast<uintptr_t>(fd));
+        const bool activeStream = (lastPacketAt.time_since_epoch().count() != 0) &&
+            (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastPacketAt).count() < 2000);
+        const auto intervalMs = activeStream ? 2000 : 1500;
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastKeepalive).count() >= intervalMs) {
+            sendControl(activeStream ? HZ26_CTRL_CMD_PING : HZ26_CTRL_CMD_START_UDP, cfg, localPort, static_cast<uintptr_t>(fd));
             lastKeepalive = now;
         }
 

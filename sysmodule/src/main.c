@@ -437,8 +437,9 @@ static void run_dsp_probe(const HzSockAddrIn *peer, uint16_t reply_port_host, ui
     hz_soc_sendto(s_udp_fd, rep, sizeof(*rep), &dst);
 }
 
-static u64 s_last_ctrl_tick = 0;
-static u64 s_ctrl_open_tick = 0;
+static u64     s_last_ctrl_tick = 0;
+static u64     s_ctrl_open_tick = 0;
+static uint8_t s_client_sends_keepalive = 0;
 
 static void handle_control_packet(const uint8_t *buf, int len, const HzSockAddrIn *peer) {
     if (len < HZ26_CTRL_LEGACY_SIZE) return;
@@ -448,6 +449,9 @@ static void handle_control_packet(const uint8_t *buf, int len, const HzSockAddrI
     switch (cp->cmd) {
     case HZ26_CTRL_CMD_START_UDP: {
         s_last_ctrl_tick = svcGetSystemTick();
+        if (!s_cfg_pending.streaming) {
+            s_client_sends_keepalive = 0;
+        }
         uint8_t prev_mask = s_cfg_pending.screen_mask;
         uint8_t new_mask  = cp->screen_mask ? cp->screen_mask : 0x01;
         uint8_t prev_mode = s_cfg_pending.quality_mode;
@@ -501,6 +505,7 @@ static void handle_control_packet(const uint8_t *buf, int len, const HzSockAddrI
     }
     case HZ26_CTRL_CMD_STOP:
         s_cfg_pending.streaming = 0;
+        s_client_sends_keepalive = 0;
         s_last_ctrl_tick = 0;
         break;
     case HZ26_CTRL_CMD_KEYFRAME:
@@ -509,6 +514,7 @@ static void handle_control_packet(const uint8_t *buf, int len, const HzSockAddrI
         s_cfg_pending.force_kf_gen[1]++;
         break;
     case HZ26_CTRL_CMD_PING:
+        s_client_sends_keepalive = 1;
         s_last_ctrl_tick = svcGetSystemTick();
         break;
     case HZ26_CTRL_CMD_PROBE_DSP:
@@ -1736,6 +1742,7 @@ static void stop_audio_thread(void) {
 // Returns 1 if OS shutdown/FIRM-reboot (0x100/0x108) or exit combo arrived while asleep.
 static int handle_sleep_entry(Handle notif_sem, bool notif_ok) {
     s_cfg_pending.streaming = 0;
+    s_client_sends_keepalive = 0;
     s_last_ctrl_tick = 0;
     __sync_synchronize();
     stop_audio_thread();
@@ -1868,10 +1875,11 @@ int main(void) {
             }
         }
 
-        // 0b. Stale-client keepalive watchdog (stop streaming if viewer crashes/sleeps for >10s)
-        if (s_cfg_pending.streaming && s_last_ctrl_tick != 0 &&
+        // 0b. Stale-client keepalive watchdog (for PING-capable viewers; stop if silent >10s)
+        if (s_cfg_pending.streaming && s_client_sends_keepalive && s_last_ctrl_tick != 0 &&
             (svcGetSystemTick() - s_last_ctrl_tick) > (TICKS_PER_US * 10000000ULL)) {
             s_cfg_pending.streaming = 0;
+            s_client_sends_keepalive = 0;
             s_last_ctrl_tick = 0;
         }
 

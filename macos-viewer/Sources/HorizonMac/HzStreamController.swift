@@ -823,18 +823,26 @@ public final class HzStreamController: ObservableObject {
             sendTcpControlOnce(host: host, pkt: startPkt)
         }
 
-        // Retry handshake every 1s until frames arrive (survives macOS Local Network prompt & Wi-Fi drops)
+        // Retry handshake every 1s until frames arrive; once streaming, send lightweight PING every 2s
         keepaliveTimer?.invalidate()
+        var tickCount = 0
         keepaliveTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            tickCount += 1
+            let shouldPing = (tickCount % 2) == 0
             Task { @MainActor in
                 guard let self, self.isConnected, self.protocolMode == .hz2026UDP else { return }
                 if self.stats.fpsTop == 0 && self.stats.fpsBot == 0 {
                     let pkt = self.makeStreamStartPacket()
                     self.sendUdpControl(pkt)
                     self.sendTcpControlOnce(host: host, pkt: pkt)
-                } else if let browser = self.nwBrowser {
-                    browser.cancel()
-                    self.nwBrowser = nil
+                } else {
+                    if let browser = self.nwBrowser {
+                        browser.cancel()
+                        self.nwBrowser = nil
+                    }
+                    if shouldPing {
+                        self.sendUdpControl(Hz26Codec.makeControlPacket(cmd: .ping))
+                    }
                 }
             }
         }
